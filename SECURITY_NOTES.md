@@ -1,6 +1,32 @@
 # Security state — v0.1 checkpoint
 
-## Fixed in this update
+## Fixed in this pass (persistence)
+
+- **`enochian.data` was write-only.** Nothing ever read it back —
+  every restart lost all data even though writes were being
+  persisted correctly after the truncation fix. `StorageEngine::load()`
+  now replays the file on boot via `binary::read_all()` and rebuilds
+  the in-memory map + index from it.
+- **`generate_genesis()` was dead code** — written but never called.
+  `Database::new()` now seeds the 156-node genesis grid on a genuinely
+  fresh install (empty/missing data file) and skips seeding if data
+  already exists on disk.
+- **Genesis addresses weren't actually Base62.** The old generator
+  built addresses like `"0100"` (decimal digits), not real Base62 —
+  contradicting the spec's own `A9k2`-style examples and leaving
+  `base62::encode()` unused. Fixed to encode each coordinate component
+  properly.
+- **`recovery::recover()` was dead code**, never called on boot. Now
+  runs at startup and prints the WAL contents. Worth being precise
+  about what it does *not* yet do: it doesn't replay uncommitted WAL
+  entries into storage — durability instead comes from every insert
+  being written to disk (`binary::append_node`) before `insert()`
+  returns. If you want real WAL-replay-based crash recovery (recovering
+  writes that hit the WAL but never made it to `enochian.data`), that's
+  still a gap — right now WAL is a log, not yet a recovery mechanism.
+
+## Fixed earlier (security)
+
 
 1. **Data-loss bug in binary.rs**: `write_node` used `File::create()`,
    which truncates `enochian.data` on every call. Every insert was
