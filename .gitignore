@@ -1,4 +1,5 @@
 research_notes/
+.idea/
 # Build artifacts
 /target
 
