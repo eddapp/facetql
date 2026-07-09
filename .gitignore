@@ -1,0 +1,11 @@
+research_notes/
+# Build artifacts
+/target
+
+# Runtime data — generated when the server runs
+enochian.data
+enochian.wal
+
+# rustfmt backup files
+**/*.rs.bk
+
