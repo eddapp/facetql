@@ -133,4 +133,72 @@ impl StorageEngine {
     pub fn nodes_by_owner(&self, owner: &str) -> Vec<&Node> {
         self.nodes.values().filter(|n| n.owner == owner).collect()
     }
+
+    /// General-purpose listing for building a real application on top
+    /// of this instead of hand-fetching one address at a time: filter
+    /// by `kind` and/or `owner`, apply the same `can_read` rule a
+    /// single-node GET would, then paginate. Still a linear scan over
+    /// every live node — the honest ceiling on this is "fine for a
+    /// pilot, not fine once there are millions of nodes," and a real
+    /// kind/owner index is the follow-up once that's a real constraint.
+    pub fn query(
+        &self,
+        kind: Option<&str>,
+        owner: Option<&str>,
+        requester: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<&Node> {
+        self.nodes
+            .values()
+            .filter(|n| kind.map_or(true, |k| n.kind == k))
+            .filter(|n| owner.map_or(true, |o| n.owner == o))
+            .filter(|n| n.can_read(requester))
+            .skip(offset)
+            .take(limit)
+            .collect()
+    }
+
+    /// Creates a node and, in the same call, one or more outgoing edges
+    /// from it — the shape almost every real write is (e.g. "create
+    /// this Goal and link it to the Person it belongs to"), and doing
+    /// it as two separate API calls leaves a window where the node
+    /// exists with no link if the client crashes or drops the
+    /// connection between them.
+    ///
+    /// This is *best-effort* atomicity, not full ACID — see
+    /// SECURITY_NOTES.md. What it actually does: insert the node, then
+    /// attempt each edge in order. If every edge succeeds, return them.
+    /// If any edge fails (almost always because its target doesn't
+    /// exist), stop immediately, tombstone the node just created so it
+    /// doesn't end up live-but-half-linked, and return which edges
+    /// already succeeded so the caller knows exactly what state was
+    /// left behind — those already-created edges are NOT rolled back,
+    /// because there's no edge tombstone mechanism yet (flagged in
+    /// SECURITY_NOTES.md as a known gap). A real transaction log is the
+    /// eventual fix; this closes the common case without it.
+    pub fn insert_with_edges(
+        &mut self,
+        node: Node,
+        edge_targets: Vec<(String, String)>,
+    ) -> Result<Vec<Edge>, (String, Vec<Edge>)> {
+        let address = node.address.clone();
+        let owner = node.owner.clone();
+
+        self.insert(node).map_err(|e| (e, Vec::new()))?;
+
+        let mut created = Vec::new();
+        for (to, kind) in edge_targets {
+            let edge = Edge::new(address.clone(), to, kind, owner.clone());
+            match self.insert_edge(edge.clone()) {
+                Ok(()) => created.push(edge),
+                Err(e) => {
+                    let _ = self.delete(&address);
+                    return Err((e, created));
+                }
+            }
+        }
+
+        Ok(created)
+    }
 }

@@ -1,13 +1,13 @@
 use axum::{
     Router,
     routing::{get, post, put, delete},
-    extract::{State, Json, Path, Extension},
+    extract::{State, Json, Path, Extension, Query},
     http::StatusCode,
     middleware,
     response::IntoResponse,
 };
 use std::sync::Arc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::database::Database;
 use crate::core::node::{Node, Visibility};
@@ -16,14 +16,27 @@ use crate::core::coordinate::Coordinate;
 use crate::auth::{auth_middleware, AuthOwner};
 
 #[derive(Deserialize)]
+pub struct EdgeSpec {
+    pub to: String,
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
 pub struct CreateNodeRequest {
     pub address: String,
+    pub kind: String,
     pub x: u8,
     pub y: u8,
     pub z: u8,
     pub q: u8,
     pub data: String,
     pub public: Option<bool>,
+    /// Optional outgoing edges to create atomically alongside the node
+    /// — see StorageEngine::insert_with_edges. Most application writes
+    /// are "create this thing and link it to that thing"; this lets a
+    /// client do it in one round trip instead of two.
+    #[serde(default)]
+    pub edges: Vec<EdgeSpec>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +52,28 @@ pub struct CreateEdgeRequest {
     pub kind: String,
 }
 
+/// Query params for GET /nodes. All optional — no filters returns every
+/// node the requester can read (own + public), capped by `limit`.
+#[derive(Deserialize)]
+pub struct QueryParams {
+    pub kind: Option<String>,
+    pub owner: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct CreateNodeResponse {
+    address: String,
+    edges_created: Vec<Edge>,
+}
+
+#[derive(Serialize)]
+struct CreateNodeError {
+    error: String,
+    edges_created_before_failure: Vec<Edge>,
+}
+
 pub fn create_router(db: Arc<Database>) -> Router {
     let protected = Router::new()
         .route("/node", post(create_node))
@@ -46,6 +81,7 @@ pub fn create_router(db: Arc<Database>) -> Router {
         .route("/node/:address", put(update_node))
         .route("/node/:address", delete(delete_node))
         .route("/node/:address/owned", get(list_owned))
+        .route("/nodes", get(query_nodes))
         .route("/edge", post(create_edge))
         .route("/node/:address/edges/out", get(get_edges_out))
         .route("/node/:address/edges/in", get(get_edges_in))
@@ -59,26 +95,37 @@ async fn home() -> String {
     "Enochian Online".to_string()
 }
 
-/// `owner` is no longer read from the request body — see
-/// `auth::AuthOwner`. A client authenticates as whoever their token
-/// maps to and every node they create is owned by that identity; there
-/// is no way to create a node "as" someone else.
+/// `owner` is never read from the request body — see `auth::AuthOwner`.
+/// A client authenticates as whoever their token maps to and every
+/// node/edge they create is owned by that identity.
 async fn create_node(
     State(db): State<Arc<Database>>,
     Extension(AuthOwner(owner)): Extension<AuthOwner>,
     Json(payload): Json<CreateNodeRequest>,
 ) -> impl IntoResponse {
     let coordinate = Coordinate::new(payload.x, payload.y, payload.z, payload.q);
-    let mut node = Node::new(coordinate, payload.address.clone(), owner);
+    let mut node = Node::new(coordinate, payload.address.clone(), payload.kind, owner);
     node.data = payload.data;
     if payload.public.unwrap_or(false) {
         node.visibility = Visibility::Public;
     }
 
+    let address = node.address.clone();
+    let edge_targets: Vec<(String, String)> =
+        payload.edges.into_iter().map(|e| (e.to, e.kind)).collect();
+
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
-    match engine.insert(node) {
-        Ok(()) => (StatusCode::CREATED, "Node created").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    match engine.insert_with_edges(node, edge_targets) {
+        Ok(edges_created) => (
+            StatusCode::CREATED,
+            Json(CreateNodeResponse { address, edges_created }),
+        )
+            .into_response(),
+        Err((e, edges_created_before_failure)) => (
+            StatusCode::BAD_REQUEST,
+            Json(CreateNodeError { error: e, edges_created_before_failure }),
+        )
+            .into_response(),
     }
 }
 
@@ -97,12 +144,9 @@ async fn get_node(
     }
 }
 
-/// New in this pass. `can_write` was defined back in the v0.1
-/// checkpoint but nothing called it — there was no update route to
-/// guard. This is that route: re-inserting under the same address
-/// overwrites the live value (see StorageEngine::insert docs), but
-/// only after the ownership check, and now `requester` comes from the
-/// authenticated token rather than a header the client fully controls.
+/// `PUT /node/:address` — enforces `can_write` (owner-only), then
+/// re-inserts under the same address, which StorageEngine::insert
+/// treats as an overwrite of the live value.
 async fn update_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
@@ -132,8 +176,6 @@ async fn update_node(
     }
 }
 
-/// New in this pass — see `storage::tombstone` for why deletion is a
-/// tombstone record rather than an in-place removal from the log.
 async fn delete_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
@@ -156,9 +198,6 @@ async fn delete_node(
     }
 }
 
-/// Every live node the requester owns. `:address` in the path is
-/// unused (kept only so this can hang off the same `/node/:address/...`
-/// family) — flagged here rather than silently ignored.
 async fn list_owned(
     State(db): State<Arc<Database>>,
     Extension(AuthOwner(requester)): Extension<AuthOwner>,
@@ -168,9 +207,29 @@ async fn list_owned(
     (StatusCode::OK, Json(owned)).into_response()
 }
 
-/// Creates a relationship between two nodes. Ownership is the edge
-/// creator, from the authenticated token — same model as nodes. Both
-/// endpoints must already exist (enforced in StorageEngine::insert_edge).
+/// `GET /nodes?kind=Goal&owner=alice&limit=50&offset=0` — the route
+/// that makes this usable like an application database instead of a
+/// pure key-value store. `limit` defaults to 50 and is capped at 500 so
+/// one request can't be used to walk the entire dataset; paginate with
+/// `offset` for more.
+async fn query_nodes(
+    State(db): State<Arc<Database>>,
+    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Query(params): Query<QueryParams>,
+) -> impl IntoResponse {
+    let limit = params.limit.unwrap_or(50).min(500);
+    let offset = params.offset.unwrap_or(0);
+
+    let engine = db.engine.read().expect("storage engine lock poisoned");
+    let results: Vec<Node> = engine
+        .query(params.kind.as_deref(), params.owner.as_deref(), &requester, limit, offset)
+        .into_iter()
+        .cloned()
+        .collect();
+
+    (StatusCode::OK, Json(results)).into_response()
+}
+
 async fn create_edge(
     State(db): State<Arc<Database>>,
     Extension(AuthOwner(owner)): Extension<AuthOwner>,
@@ -185,10 +244,6 @@ async fn create_edge(
     }
 }
 
-/// Outgoing edges are only returned if the requester can read the
-/// source node — an edge list can leak the existence/kind of
-/// relationships even if the target nodes themselves are private, so
-/// it's gated the same way a node read is.
 async fn get_edges_out(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,

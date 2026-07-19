@@ -13,7 +13,7 @@ pub fn generate_genesis() -> Vec<Node> {
                 .iter()
                 .map(|&component| base62::encode(component))
                 .collect();
-            nodes.push(Node::new(coordinate, address, "system".to_string()));
+            nodes.push(Node::new(coordinate, address, "GenesisCell".to_string(), "system".to_string()));
         }
     }
     nodes

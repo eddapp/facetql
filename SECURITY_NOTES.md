@@ -146,3 +146,36 @@ Multi-op transactions (create node + create edge as one atomic unit) is
 probably the next highest-value piece — case data is inherently relational
 (a goal doesn't mean much without being linked to a person), and right now
 there's a window where that link can silently fail to happen.
+
+## v0.3 checkpoint — typed nodes, querying, atomic create-with-edges
+
+### Added
+
+- **`Node.kind`** — every node now declares its entity type (`"Person"`,
+  `"Goal"`, `"Resource"`, etc.). This is a breaking format change: a v0.1/v0.2
+  `enochian.data` file will fail to deserialize under v0.3, since the byte
+  layout gained a field. There's no data in production yet, so this wasn't
+  written as a migration — if that's no longer true by the time this lands,
+  say so before merging and a migration path needs to be written first.
+- **`GET /nodes?kind=&owner=&limit=&offset=`** — filtered, paginated listing.
+  This is what turns the API from "point lookups only" into something an
+  application can actually build list views against. Same `can_read` rule as
+  a single GET is applied per-node, so filters can't be used to enumerate
+  private data.
+- **Atomic create-with-edges** — `POST /node` now accepts an optional `edges`
+  array and creates them right after the node in the same call
+  (`StorageEngine::insert_with_edges`). Verified live: the success path
+  (node + edge both created), and the failure path (edge target missing →
+  node is tombstoned, confirmed gone via a follow-up GET). This is
+  best-effort atomicity for the single most common write pattern, not a
+  general transaction system — see the caveat in `API_REFERENCE.md` about
+  what happens with more than one edge in the list.
+- **`API_REFERENCE.md`** — full endpoint documentation for client teams
+  (Swift/Kotlin/web) building against this without reading the Rust source.
+
+### Still NOT done
+
+Same list as the v0.2 notes, minus general node/edge querying (now done):
+edge deletion, real multi-node-and-edge transactions beyond the
+create-with-edges special case, TLS, encryption at rest, WAL-replay-based
+crash recovery, and any kind of schema validation on `data` itself.
