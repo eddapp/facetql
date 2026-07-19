@@ -3,6 +3,7 @@ mod core;
 mod storage;
 mod rules;
 mod database;
+mod auth;
 
 use api::routes::create_router;
 use database::Database;
@@ -23,8 +24,10 @@ async fn main() {
 
     println!("Enochian Server Running on port 8080");
     println!(
-        "Auth: requests to /node* require header 'x-api-key'. \
-         Set ENOCHIAN_API_KEY env var in production — a dev default is used otherwise."
+        "Auth: requests to /node* and /edge* require header 'x-api-key', mapped to an \
+         owner identity via ENOCHIAN_TOKENS (format: token1:alice,token2:bob). \
+         A single dev token is used if ENOCHIAN_TOKENS is unset — do not run \
+         production traffic against that."
     );
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")

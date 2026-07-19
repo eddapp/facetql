@@ -72,3 +72,77 @@ Replace the shared API key with per-client tokens (even a static
 token-to-owner-name map to start) so `owner` on write is derived from
 who's authenticated, not self-reported in the request body. That one
 change closes the biggest remaining gap.
+
+## v0.2 checkpoint — relationships, per-client auth, update/delete
+
+### Added
+
+- **Edges (relationships between nodes).** New `Edge { from, to, kind, owner }`
+  type, its own append-only log (`enochian.edges`), and an in-memory adjacency
+  index in both directions. `POST /edge`, `GET /node/:address/edges/out`,
+  `GET /node/:address/edges/in`. Both endpoints of an edge must already exist.
+  This was the biggest functional gap for any real data model (people, orgs,
+  goals, steps, resources all need to reference each other) — v0.1 had no way
+  to connect two nodes at all.
+- **Per-client tokens, replacing the single shared API key.** `ENOCHIAN_TOKENS`
+  env var (`token1:alice,token2:bob`) maps each token to an owner identity.
+  `owner` is no longer read from the request body on `create_node` — it comes
+  entirely from the authenticated token via request extensions
+  (`auth::AuthOwner`). A client can no longer claim to write data as anyone
+  else; verified directly (see test below). This was flagged in the v0.1 notes
+  as "the one change that closes the biggest remaining gap" — done, though it's
+  still a static map, not JWT/refresh/revocation.
+- **Update route.** `PUT /node/:address` — enforces `can_write` (owner-only,
+  same as before), then re-inserts under the same address (the storage engine
+  already treated same-address inserts as overwrites; this was just missing a
+  route and an authorization check in front of it).
+- **Delete route.** `DELETE /node/:address` — enforces `can_write`, then
+  appends the address to a new `enochian.tombstones` log rather than mutating
+  the append-only data file. `StorageEngine::load()` now filters tombstoned
+  addresses out of the rebuilt in-memory view, so a delete survives a restart.
+  The underlying record in `enochian.data` is untouched (still recoverable by
+  an operator who needs to investigate), it's just no longer live.
+- **`GET /node/:address/owned`** — every live node the authenticated caller
+  owns. Linear scan; fine at this scale, flagged as the first thing to index
+  properly once it isn't.
+
+### Verified with a live smoke test (not just "should work")
+
+Ran the built binary and exercised it with curl: created two nodes and an
+edge as one identity, confirmed a second identity gets 403 on reading and
+writing the first identity's private node, confirmed a client-supplied
+`owner` field in the request body is silently overridden by the authenticated
+token (i.e. ownership spoofing does not work), updated and deleted a node,
+and confirmed both the edge and the delete survive a full process restart
+(tombstone + both logs replay correctly together).
+
+### Still NOT done — same honesty policy as the v0.1 notes
+
+- **No edge deletion yet.** `Edge::can_write` exists but nothing calls it —
+  same situation Node::can_write was in in the v0.1 notes. Needs a tombstone
+  identity scheme for edges (no single address the way nodes have one; likely
+  `(from, to, kind)`) before it's wired in.
+- **Tokens are still a static map**, not real per-session JWT/refresh/
+  revocation — anyone with a leaked token has that owner's full access until
+  the token is rotated by changing the env var and restarting.
+- **No encryption at rest, no TLS**, same as v0.1.
+- **No query language beyond point-get, owner-scan, and edge traversal.** No
+  filtering, no pagination, no full-text search. Anything resembling "find all
+  Goals with status=incomplete" needs to be built client-side today by pulling
+  everything and filtering, which won't scale past a small dataset.
+- **No real transactions.** Creating a node and an edge to it are two separate
+  operations, each individually durable — if the process dies between them
+  you can be left with a node and no edge, not a clean rollback. The
+  `Transaction`/`Operation` scaffolding in `storage/transaction.rs` still isn't
+  wired to anything.
+- **WAL is still a log, not a replay-based recovery mechanism** — durability
+  continues to come from every write completing before the API call returns,
+  not from replaying the WAL on boot. Real crash-mid-write recovery is still
+  open.
+
+### Suggested next slice
+
+Multi-op transactions (create node + create edge as one atomic unit) is
+probably the next highest-value piece — case data is inherently relational
+(a goal doesn't mean much without being linked to a person), and right now
+there's a window where that link can silently fail to happen.

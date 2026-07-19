@@ -1,21 +1,25 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use crate::core::node::Node;
 
-/// Appends a node to enochian.data as a length-prefixed record and
-/// returns the byte offset it was written at.
+/// Appends any serializable record to `path` as a length-prefixed
+/// bincode record and returns the byte offset it was written at.
 ///
-/// Previous version used File::create(), which truncates the file on
-/// every call — each new node silently destroyed every node written
-/// before it. This was a data-loss bug, not just a missing feature.
-pub fn append_node(node: &Node) -> std::io::Result<u64> {
-    let bytes = bincode::serialize(node).expect("failed to serialize node");
+/// Generalized from the original node-only `append_node` so the same
+/// append-only, offset-indexed format backs both `enochian.data`
+/// (nodes) and `enochian.edges` (relationships) instead of duplicating
+/// this logic per record type. The format itself is unchanged from the
+/// v0.1 checkpoint — this is a refactor, not a migration.
+pub fn append_record<T: Serialize>(path: &str, record: &T) -> std::io::Result<u64> {
+    let bytes = bincode::serialize(record).expect("failed to serialize record");
     let len = bytes.len() as u32;
 
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open("enochian.data")?;
+        .open(path)?;
 
     let offset = file.metadata()?.len();
 
@@ -25,14 +29,12 @@ pub fn append_node(node: &Node) -> std::io::Result<u64> {
     Ok(offset)
 }
 
-/// Reads a single node back from a known offset, using the length
-/// prefix written by append_node to know how many bytes to read.
-/// Kept for future point-reads once the dataset outgrows an
-/// in-memory index — reads today go through load()/read_all() at
-/// startup instead.
+/// Reads a single record back from a known offset in `path`.
+/// Kept for future point-reads once a dataset outgrows an in-memory
+/// index — reads today go through load()/read_all_records() at startup.
 #[allow(dead_code)]
-pub fn read_node_at(offset: u64) -> std::io::Result<Node> {
-    let mut file = File::open("enochian.data")?;
+pub fn read_record_at<T: DeserializeOwned>(path: &str, offset: u64) -> std::io::Result<T> {
+    let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
 
     let mut len_buf = [0u8; 4];
@@ -42,19 +44,18 @@ pub fn read_node_at(offset: u64) -> std::io::Result<Node> {
     let mut data_buf = vec![0u8; len];
     file.read_exact(&mut data_buf)?;
 
-    let node: Node = bincode::deserialize(&data_buf)
-        .expect("failed to deserialize node — file may be corrupted");
-    Ok(node)
+    let record: T = bincode::deserialize(&data_buf)
+        .expect("failed to deserialize record — file may be corrupted");
+    Ok(record)
 }
 
-/// Sequentially replays enochian.data from the start, returning every
-/// (offset, node) record in file order. Because writes are append-only,
-/// a later record for the same address is the newer value — callers
-/// should let later entries overwrite earlier ones when rebuilding
-/// state. Returns an empty list if the file doesn't exist yet (first
-/// run).
-pub fn read_all() -> std::io::Result<Vec<(u64, Node)>> {
-    let mut file = match File::open("enochian.data") {
+/// Sequentially replays `path` from the start, returning every
+/// (offset, record) in file order. Because writes are append-only, a
+/// later record for the same key is the newer value — callers rebuild
+/// state by letting later entries overwrite earlier ones. Returns an
+/// empty list if the file doesn't exist yet (first run).
+pub fn read_all_records<T: DeserializeOwned>(path: &str) -> std::io::Result<Vec<(u64, T)>> {
+    let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -74,12 +75,31 @@ pub fn read_all() -> std::io::Result<Vec<(u64, Node)>> {
         let mut data_buf = vec![0u8; record_len];
         file.read_exact(&mut data_buf)?;
 
-        let node: Node = bincode::deserialize(&data_buf)
-            .expect("failed to deserialize node during recovery — file may be corrupted");
+        let record: T = bincode::deserialize(&data_buf)
+            .expect("failed to deserialize record during recovery — file may be corrupted");
 
-        records.push((offset, node));
+        records.push((offset, record));
         offset += 4 + record_len as u64;
     }
 
     Ok(records)
 }
+
+/// Node-specific convenience wrappers over the generic functions above,
+/// kept so call sites that only deal with nodes (the common case) don't
+/// need to name the storage path or turbofish the type at every call.
+pub fn append_node(node: &Node) -> std::io::Result<u64> {
+    append_record(NODES_PATH, node)
+}
+
+#[allow(dead_code)]
+pub fn read_node_at(offset: u64) -> std::io::Result<Node> {
+    read_record_at(NODES_PATH, offset)
+}
+
+pub fn read_all() -> std::io::Result<Vec<(u64, Node)>> {
+    read_all_records(NODES_PATH)
+}
+
+pub const NODES_PATH: &str = "enochian.data";
+pub const EDGES_PATH: &str = "enochian.edges";

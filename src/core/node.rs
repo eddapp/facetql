@@ -42,10 +42,7 @@ impl Node {
 
     /// Only the owner may mutate a node in this version.
     /// Shared/collaborative write access is a future ACL-list feature.
-    /// Not yet called anywhere — there's no update/delete route in
-    /// api/routes.rs yet for it to guard. Wire this in when those
-    /// routes are built; don't skip it then.
-    #[allow(dead_code)]
+    /// Enforced by the update/delete routes in api/routes.rs.
     pub fn can_write(&self, requester: &str) -> bool {
         self.owner == requester
     }
