@@ -112,3 +112,10 @@ pub fn nodes_path() -> std::path::PathBuf {
 pub fn edges_path() -> std::path::PathBuf {
     config::data_file("enochian.edges")
 }
+
+/// Persistent, admin-manageable user records — see core/user.rs.
+/// Same append-only, offset-indexed format as nodes and edges;
+/// StorageEngine::load() replays it the same way.
+pub fn users_path() -> std::path::PathBuf {
+    config::data_file("enochian.users")
+}

@@ -103,6 +103,27 @@ matters for your compliance requirements).
 
 Returns every live node whose owner matches your authenticated identity.
 
+### `POST /node/:address/claim` — atomic job claim
+
+No body. Claims the node for the authenticated identity if nobody has yet.
+
+**Success — `200 OK`**, body `claimed`.
+**Already claimed — `409 Conflict`**, body `already claimed by <owner>`.
+
+Safe under real concurrency — verified with genuinely simultaneous requests
+from multiple identities; exactly one wins.
+
+### `GET /events` — live change feed (Server-Sent Events)
+
+Connect and keep the connection open (`curl -N`, or `EventSource` in a
+browser/native client). Every successful write anywhere in the database — 
+node created/updated/deleted, edge created, node claimed, user
+created/revoked — is pushed here as it happens.
+
+**Known gap:** this is currently unfiltered — every connected subscriber
+sees every event regardless of node ownership/visibility. Do not point this
+at anything with sensitive multi-owner data yet; see `SECURITY_NOTES.md`.
+
 ### `GET /nodes?kind=&owner=&limit=&offset=` — the query endpoint
 
 This is the one to build list views against. All params optional:
@@ -139,6 +160,39 @@ Most errors are plain-text bodies with the relevant HTTP status
 (`401`/`403`/`404`/`400`/`500`). The two JSON-shaped exceptions are the
 `POST /node` success/failure bodies documented above, since those need to
 carry structured edge-creation results.
+
+## Roles and admin
+
+Every identity is `User` or `Admin`. An Admin bypasses ownership checks
+entirely on reads/writes/queries — the same idea as a Postgres superuser.
+Bootstrap your first admin via `ENOCHIAN_TOKENS=token:owner:admin`; create
+every subsequent user through the API below instead of growing that env var.
+
+### `POST /admin/users` — create a user (admin only)
+
+```json
+{ "owner": "bob", "role": "user" }
+```
+`role` is `"admin"` or `"user"` (defaults to `"user"` if omitted).
+
+**Success — `201 Created`:**
+```json
+{ "owner": "bob", "role": "User", "token": "f949ad35..." }
+```
+The token is shown **exactly once**, here. It's stored only as a hash —
+there's no way to retrieve it again. If it's lost, revoke and recreate.
+
+### `GET /admin/users` — list persistent users (admin only)
+
+Returns `[{ "owner": "bob", "role": "User" }, ...]` — never tokens or
+hashes. Does **not** include static `ENOCHIAN_TOKENS` bootstrap identities,
+only ones created through this API.
+
+### `DELETE /admin/users/:owner` — revoke a user (admin only)
+
+Immediately invalidates that owner's token(s). `204` on success, `404` if
+no persistent user has that owner name (a static bootstrap identity isn't
+revocable this way — remove it from `ENOCHIAN_TOKENS` and restart instead).
 
 ## Known gaps a client team should plan around
 

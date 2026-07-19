@@ -1,82 +1,124 @@
 use axum::{
-    extract::Request,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-/// Authenticated identity for the current request, attached to
-/// request extensions by `auth_middleware` after a token is verified.
-/// Handlers pull this instead of trusting a client-supplied `owner`
-/// field, which was the biggest gap flagged in SECURITY_NOTES.md:
-/// "the owner field on write is client-supplied, not derived from an
-/// authenticated identity." With this in place, `owner` on every write
-/// is whoever the token maps to, full stop — a client cannot write
-/// data as anyone else no matter what they put in the request body.
+use crate::core::user::Role;
+use crate::database::Database;
+
+/// Authenticated identity for the current request, attached to request
+/// extensions by `auth_middleware`. Carries a role now, not just an
+/// owner — this is what lets a handler decide "does this identity get
+/// to bypass ownership checks" the way a Postgres superuser bypasses
+/// row-level security, or a MySQL root user bypasses GRANTs.
 #[derive(Debug, Clone)]
-pub struct AuthOwner(pub String);
+pub struct AuthIdentity {
+    pub owner: String,
+    pub role: Role,
+}
+
+impl AuthIdentity {
+    pub fn is_admin(&self) -> bool {
+        self.role == Role::Admin
+    }
+}
 
 const DEV_TOKEN: &str = "dev-local-key-change-me";
 const DEV_OWNER: &str = "dev";
 
-/// Per-client token -> owner map, loaded once from `ENOCHIAN_TOKENS`.
+/// Hashes a token with SHA-256 for comparison against persistent user
+/// records. Tokens are bearer credentials — treated the same way a
+/// password would be, not stored or logged in plaintext anywhere past
+/// the moment they're generated and returned to the caller once.
+pub fn hash_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// The static, env-var bootstrap layer. Format: `token1:alice,token2:bob`
+/// for a normal user, or `token3:root:admin` (a third colon-separated
+/// field) to mark that identity as Admin. This exists to solve the
+/// bootstrap problem every one of these systems has: something has to
+/// be able to authenticate before there's a persistent user store to
+/// authenticate against — exactly the role POSTGRES_USER/
+/// POSTGRES_PASSWORD play for a fresh Postgres container, or root's
+/// initial password in MySQL.
 ///
-/// Format: `token1:alice,token2:bob`. This is still the "static
-/// token-to-owner-name map" the security notes described as the
-/// starting point, not full JWT/refresh/revocation — but it closes the
-/// specific gap called out as most urgent: no more single shared key
-/// where anyone who has it can claim to be anyone.
-///
-/// If `ENOCHIAN_TOKENS` isn't set, falls back to one dev token mapped
-/// to owner "dev", with a boot-time warning — mirrors how the old
-/// single-key dev default worked, so local development doesn't need
-/// any setup, but production is expected to set real tokens.
-fn token_map() -> &'static HashMap<String, String> {
-    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// Everything created after bootstrap should go through
+/// `POST /admin/users` (persistent, admin-manageable, hashed at rest)
+/// instead of growing this env var forever.
+fn static_token_map() -> &'static HashMap<String, (String, Role)> {
+    static MAP: OnceLock<HashMap<String, (String, Role)>> = OnceLock::new();
     MAP.get_or_init(|| {
         match std::env::var("ENOCHIAN_TOKENS") {
             Ok(raw) => raw
                 .split(',')
-                .filter_map(|pair| {
-                    let mut parts = pair.splitn(2, ':');
+                .filter_map(|entry| {
+                    let mut parts = entry.splitn(3, ':');
                     let token = parts.next()?.trim().to_string();
                     let owner = parts.next()?.trim().to_string();
+                    let role = match parts.next().map(str::trim) {
+                        Some("admin") => Role::Admin,
+                        _ => Role::User,
+                    };
                     if token.is_empty() || owner.is_empty() {
                         None
                     } else {
-                        Some((token, owner))
+                        Some((token, (owner, role)))
                     }
                 })
                 .collect(),
             Err(_) => {
                 eprintln!(
                     "warning: ENOCHIAN_TOKENS not set — using a single dev token \
-                     ('{DEV_TOKEN}' -> owner '{DEV_OWNER}'). Do not run production \
-                     traffic against this."
+                     ('{DEV_TOKEN}' -> owner '{DEV_OWNER}', role Admin) so there's a way \
+                     to bootstrap the first real admin via POST /admin/users. \
+                     Do not run production traffic against this."
                 );
-                HashMap::from([(DEV_TOKEN.to_string(), DEV_OWNER.to_string())])
+                HashMap::from([(DEV_TOKEN.to_string(), (DEV_OWNER.to_string(), Role::Admin))])
             }
         }
     })
 }
 
-/// Verifies the `x-api-key` header against the token map and, on
-/// success, attaches the resolved `AuthOwner` to the request before
-/// passing it on. Handlers read `Extension<AuthOwner>` — see
-/// `api/routes.rs`.
-pub async fn auth_middleware(headers: HeaderMap, mut req: Request, next: Next) -> Response {
-    let provided = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-
-    let owner = match provided.and_then(|key| token_map().get(key)) {
-        Some(owner) => owner.clone(),
+/// Checks the static bootstrap map first (cheap, no lock), then the
+/// persistent hashed user store (needs the storage engine's read lock —
+/// see StorageEngine::find_user_by_hash). Attaches `AuthIdentity` on
+/// success; 401 otherwise.
+pub async fn auth_middleware(
+    State(db): State<Arc<Database>>,
+    headers: HeaderMap,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let provided = match headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        Some(v) => v,
         None => {
-            return (StatusCode::UNAUTHORIZED, "missing or invalid x-api-key header")
-                .into_response();
+            return (StatusCode::UNAUTHORIZED, "missing x-api-key header").into_response();
         }
     };
 
-    req.extensions_mut().insert(AuthOwner(owner));
-    next.run(req).await
+    let identity = if let Some((owner, role)) = static_token_map().get(provided) {
+        Some(AuthIdentity { owner: owner.clone(), role: *role })
+    } else {
+        let hash = hash_token(provided);
+        let engine = db.engine.read().expect("storage engine lock poisoned");
+        engine
+            .find_user_by_hash(&hash)
+            .map(|record| AuthIdentity { owner: record.owner.clone(), role: record.role })
+    };
+
+    match identity {
+        Some(identity) => {
+            req.extensions_mut().insert(identity);
+            next.run(req).await
+        }
+        None => (StatusCode::UNAUTHORIZED, "invalid x-api-key").into_response(),
+    }
 }

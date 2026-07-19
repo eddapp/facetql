@@ -278,3 +278,55 @@ the 1024-message buffer. If Project Interstate needs "catch me up on
 everything I missed while I was offline," that's a different, not-yet-built
 feature (an actual persisted event log with an offset/cursor), not something
 this broadcast channel does.
+
+## v0.6 checkpoint — roles and a real admin/user system
+
+Prompted by: "doesn't Postgres/MySQL/Redis already do this?" — yes, and this
+checkpoint brings Enochian to roughly the same place: a bootstrap
+superuser plus a persistent, admin-manageable user store, instead of every
+authenticated identity being equal.
+
+### Added
+
+- **`Role` (User/Admin)** on every identity. Admin bypasses ownership checks
+  on reads/writes/queries — same rationale as a Postgres superuser bypassing
+  row-level security by default. Verified live: an admin token read a
+  private node it didn't own; a non-admin, non-owner identity correctly got
+  403 on the same node.
+- **Persistent, hashed user store** (`enochian.users`, same append-only
+  format as nodes/edges). `POST /admin/users` (admin-only) generates a real
+  random 32-byte token, returns it exactly once, and stores only its
+  SHA-256 hash — the plaintext is never persisted or logged anywhere.
+  `GET /admin/users` lists owner+role (never tokens or hashes).
+  `DELETE /admin/users/:owner` revokes — verified live, including that the
+  revoked token immediately stops authenticating.
+- **`ENOCHIAN_TOKENS` now accepts a third field for role**:
+  `token:owner:admin`. This static map remains the bootstrap layer only —
+  the same job `POSTGRES_USER`/`POSTGRES_PASSWORD` do for a fresh Postgres
+  container, or root's initial password in MySQL. Everything created after
+  bootstrap should go through `POST /admin/users`, not grow this env var.
+- If `ENOCHIAN_TOKENS` is unset, the dev fallback token is now Admin
+  (previously undefined role) specifically so local dev has a way to call
+  `POST /admin/users` and bootstrap a real first admin without hand-editing
+  environment variables.
+
+### Known gaps, stated plainly
+
+- **No password/token rotation policy, no expiry.** A generated token is
+  valid forever until explicitly revoked. Real systems generally support
+  expiring credentials; this doesn't yet.
+- **Only two roles.** Nothing like Postgres's per-table/per-column GRANT
+  system — it's "regular user" or "bypasses everything," not fine-grained
+  privileges. Fine for now, a real limitation if Project Interstate needs
+  e.g. "this identity can verify Goal completions but not read Person
+  records."
+- **`revoke_user` revokes every persistent record for that owner name**,
+  not a specific token. If one owner somehow has multiple tokens (not
+  currently possible through `POST /admin/users`, which always creates one),
+  revoking by owner takes all of them. Worth revisiting if multi-token-per-
+  owner ever becomes a real use case.
+- **Admin actions aren't yet written to a dedicated audit trail** beyond the
+  existing WAL text log — "who created/revoked which user, when" is
+  reconstructable from the WAL but there's no queryable audit log the way a
+  compliance-sensitive deployment (e.g. anything touching PIAL identities)
+  would eventually want.

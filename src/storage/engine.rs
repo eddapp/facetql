@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use crate::core::node::Node;
 use crate::core::edge::Edge;
+use crate::core::user::UserRecord;
 use crate::storage::binary;
 use crate::storage::index::Index;
 use crate::storage::tombstone;
@@ -35,6 +36,8 @@ pub struct StorageEngine {
     /// step belongs to").
     pub edges_out: HashMap<String, Vec<Edge>>,
     pub edges_in: HashMap<String, Vec<Edge>>,
+    /// Persistent users, keyed by token_hash. See core/user.rs.
+    pub users: HashMap<String, UserRecord>,
 }
 
 impl StorageEngine {
@@ -44,6 +47,7 @@ impl StorageEngine {
             index: Index::new(),
             edges_out: HashMap::new(),
             edges_in: HashMap::new(),
+            users: HashMap::new(),
         }
     }
 
@@ -65,8 +69,22 @@ impl StorageEngine {
             engine.index_edge(edge);
         }
 
-        for address in tombstone::read_tombstones()? {
-            engine.nodes.remove(&address);
+        for (_offset, user) in binary::read_all_records::<UserRecord>(&binary::users_path())? {
+            engine.users.insert(user.token_hash.clone(), user);
+        }
+
+        // Tombstones are shared between nodes and revoked users, namespaced
+        // by a "user:" prefix so a user's token_hash can never collide with
+        // a node address. See StorageEngine::revoke_user.
+        for key in tombstone::read_tombstones()? {
+            match key.strip_prefix("user:") {
+                Some(token_hash) => {
+                    engine.users.remove(token_hash);
+                }
+                None => {
+                    engine.nodes.remove(&key);
+                }
+            }
         }
 
         Ok(engine)
@@ -244,5 +262,42 @@ impl StorageEngine {
         }
 
         Ok(created)
+    }
+
+    /// Persists a new user record (admin-created — see
+    /// `POST /admin/users` in api/routes.rs). Stores only the hash,
+    /// never the plaintext token — the caller is responsible for
+    /// returning the plaintext to whoever asked for the account exactly
+    /// once, since it can't be recovered from here afterward.
+    pub fn insert_user(&mut self, record: UserRecord) -> Result<(), String> {
+        wal::log(format!("CREATE_USER {} role={:?}", record.owner, record.role));
+        binary::append_record(&binary::users_path(), &record).map_err(|e| e.to_string())?;
+        self.users.insert(record.token_hash.clone(), record);
+        Ok(())
+    }
+
+    /// Revokes a user by token hash. Same tombstone approach as node
+    /// deletes (append-only log, can't un-write bytes) — namespaced
+    /// with a "user:" prefix so it shares the tombstone file without
+    /// colliding with node addresses. See `load()`.
+    pub fn revoke_user(&mut self, token_hash: &str) -> Result<(), String> {
+        wal::log(format!("REVOKE_USER {token_hash}"));
+        tombstone::append_tombstone(&format!("user:{token_hash}")).map_err(|e| e.to_string())?;
+        self.users.remove(token_hash);
+        Ok(())
+    }
+
+    pub fn find_user_by_hash(&self, token_hash: &str) -> Option<&UserRecord> {
+        self.users.get(token_hash)
+    }
+
+    /// Every persistent user, for `GET /admin/users`. Static
+    /// ENOCHIAN_TOKENS bootstrap identities are NOT included here —
+    /// they're not stored in the engine at all, so there's nothing for
+    /// this to list. Document that distinction to whoever's consuming
+    /// this endpoint: it shows admin-created users, not every identity
+    /// capable of authenticating.
+    pub fn list_users(&self) -> Vec<&UserRecord> {
+        self.users.values().collect()
     }
 }

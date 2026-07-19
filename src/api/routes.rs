@@ -15,7 +15,8 @@ use crate::database::Database;
 use crate::core::node::{Node, Visibility};
 use crate::core::edge::Edge;
 use crate::core::coordinate::Coordinate;
-use crate::auth::{auth_middleware, AuthOwner};
+use crate::core::user::{Role, UserRecord};
+use crate::auth::{auth_middleware, hash_token, AuthIdentity};
 use crate::storage::engine::ClaimError;
 
 #[derive(Deserialize)]
@@ -84,7 +85,10 @@ pub fn create_router(db: Arc<Database>) -> Router {
         .route("/node/:address/edges/out", get(get_edges_out))
         .route("/node/:address/edges/in", get(get_edges_in))
         .route("/events", get(subscribe_events))
-        .route_layer(middleware::from_fn(auth_middleware))
+        .route("/admin/users", post(create_user))
+        .route("/admin/users", get(list_users))
+        .route("/admin/users/:owner", delete(revoke_user))
+        .route_layer(middleware::from_fn_with_state(db.clone(), auth_middleware))
         .with_state(db);
 
     Router::new().route("/", get(home)).merge(protected)
@@ -96,11 +100,11 @@ async fn home() -> String {
 
 async fn create_node(
     State(db): State<Arc<Database>>,
-    Extension(AuthOwner(owner)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
     Json(payload): Json<CreateNodeRequest>,
 ) -> impl IntoResponse {
     let coordinate = Coordinate::new(payload.x, payload.y, payload.z, payload.q);
-    let mut node = Node::new(coordinate, payload.address.clone(), payload.kind.clone(), owner);
+    let mut node = Node::new(coordinate, payload.address.clone(), payload.kind.clone(), identity.owner);
     node.data = payload.data;
     if payload.public.unwrap_or(false) {
         node.visibility = Visibility::Public;
@@ -135,11 +139,13 @@ async fn create_node(
 async fn get_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> impl IntoResponse {
     let engine = db.engine.read().expect("storage engine lock poisoned");
     match engine.get(&address) {
-        Some(node) if node.can_read(&requester) => {
+        // Admin bypasses can_read the same way a Postgres superuser
+        // bypasses row-level security — deliberate, not a bug.
+        Some(node) if identity.is_admin() || node.can_read(&identity.owner) => {
             (StatusCode::OK, Json(node.clone())).into_response()
         }
         Some(_) => (StatusCode::FORBIDDEN, "not authorized to read this node").into_response(),
@@ -150,7 +156,7 @@ async fn get_node(
 async fn update_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
     Json(payload): Json<UpdateNodeRequest>,
 ) -> impl IntoResponse {
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
@@ -160,7 +166,7 @@ async fn update_node(
         None => return (StatusCode::NOT_FOUND, "node not found").into_response(),
     };
 
-    if !existing.can_write(&requester) {
+    if !identity.is_admin() && !existing.can_write(&identity.owner) {
         return (StatusCode::FORBIDDEN, "not authorized to modify this node").into_response();
     }
 
@@ -183,7 +189,7 @@ async fn update_node(
 async fn delete_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> impl IntoResponse {
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
 
@@ -192,7 +198,7 @@ async fn delete_node(
         None => return (StatusCode::NOT_FOUND, "node not found").into_response(),
     };
 
-    if !existing.can_write(&requester) {
+    if !identity.is_admin() && !existing.can_write(&identity.owner) {
         return (StatusCode::FORBIDDEN, "not authorized to delete this node").into_response();
     }
 
@@ -206,22 +212,17 @@ async fn delete_node(
     }
 }
 
-/// The atomic claim endpoint. `worker` is the authenticated caller
-/// (from the token), never taken from the request body — same
-/// ownership-authenticity rule as every other write. Safe because the
-/// whole check-then-set happens while holding the one write lock every
-/// mutation already goes through — see StorageEngine::claim.
 async fn claim_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
-    Extension(AuthOwner(worker)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> impl IntoResponse {
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
-    match engine.claim(&address, &worker) {
+    match engine.claim(&address, &identity.owner) {
         Ok(()) => {
             drop(engine);
             db.publish(
-                serde_json::json!({"event": "node_claimed", "address": address, "worker": worker}).to_string(),
+                serde_json::json!({"event": "node_claimed", "address": address, "worker": identity.owner}).to_string(),
             );
             (StatusCode::OK, "claimed").into_response()
         }
@@ -235,37 +236,48 @@ async fn claim_node(
 
 async fn list_owned(
     State(db): State<Arc<Database>>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> impl IntoResponse {
     let engine = db.engine.read().expect("storage engine lock poisoned");
-    let owned: Vec<Node> = engine.nodes_by_owner(&requester).into_iter().cloned().collect();
+    let owned: Vec<Node> = engine.nodes_by_owner(&identity.owner).into_iter().cloned().collect();
     (StatusCode::OK, Json(owned)).into_response()
 }
 
 async fn query_nodes(
     State(db): State<Arc<Database>>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
     Query(params): Query<QueryParams>,
 ) -> impl IntoResponse {
     let limit = params.limit.unwrap_or(50).min(500);
     let offset = params.offset.unwrap_or(0);
 
     let engine = db.engine.read().expect("storage engine lock poisoned");
-    let results: Vec<Node> = engine
-        .query(params.kind.as_deref(), params.owner.as_deref(), &requester, limit, offset)
-        .into_iter()
-        .cloned()
-        .collect();
+    // Admins see everything matching the filter, ignoring visibility —
+    // same bypass rationale as get_node. Everyone else gets the normal
+    // can_read-filtered view.
+    let results: Vec<Node> = if identity.is_admin() {
+        engine
+            .query(params.kind.as_deref(), params.owner.as_deref(), "", limit, offset)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        engine
+            .query(params.kind.as_deref(), params.owner.as_deref(), &identity.owner, limit, offset)
+            .into_iter()
+            .cloned()
+            .collect()
+    };
 
     (StatusCode::OK, Json(results)).into_response()
 }
 
 async fn create_edge(
     State(db): State<Arc<Database>>,
-    Extension(AuthOwner(owner)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
     Json(payload): Json<CreateEdgeRequest>,
 ) -> impl IntoResponse {
-    let edge = Edge::new(payload.from.clone(), payload.to.clone(), payload.kind.clone(), owner);
+    let edge = Edge::new(payload.from.clone(), payload.to.clone(), payload.kind.clone(), identity.owner);
 
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
     match engine.insert_edge(edge) {
@@ -283,11 +295,11 @@ async fn create_edge(
 async fn get_edges_out(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> impl IntoResponse {
     let engine = db.engine.read().expect("storage engine lock poisoned");
     match engine.get(&address) {
-        Some(node) if node.can_read(&requester) => {
+        Some(node) if identity.is_admin() || node.can_read(&identity.owner) => {
             (StatusCode::OK, Json(engine.edges_from(&address).to_vec())).into_response()
         }
         Some(_) => (StatusCode::FORBIDDEN, "not authorized to read this node's edges").into_response(),
@@ -298,11 +310,11 @@ async fn get_edges_out(
 async fn get_edges_in(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
-    Extension(AuthOwner(requester)): Extension<AuthOwner>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> impl IntoResponse {
     let engine = db.engine.read().expect("storage engine lock poisoned");
     match engine.get(&address) {
-        Some(node) if node.can_read(&requester) => {
+        Some(node) if identity.is_admin() || node.can_read(&identity.owner) => {
             (StatusCode::OK, Json(engine.edges_to(&address).to_vec())).into_response()
         }
         Some(_) => (StatusCode::FORBIDDEN, "not authorized to read this node's edges").into_response(),
@@ -310,31 +322,134 @@ async fn get_edges_in(
     }
 }
 
-/// The live megaphone. Connect with `curl -N` or `EventSource` and
-/// every subsequent write anywhere in the database shows up here as an
-/// SSE event.
-///
-/// KNOWN GAP, stated plainly: this broadcasts every write to every
-/// connected subscriber regardless of Node visibility/ownership. A
-/// private node's changes are currently visible on this feed to anyone
-/// holding any valid token. That's fine for a single-tenant dev setup
-/// and NOT fine once this holds real multi-owner data — per-subscriber
-/// filtering (only publish events for nodes the subscriber can read)
-/// is the needed follow-up before this is safe for that. See
-/// SECURITY_NOTES.md.
 async fn subscribe_events(
     State(db): State<Arc<Database>>,
-    Extension(AuthOwner(_requester)): Extension<AuthOwner>,
+    Extension(_identity): Extension<AuthIdentity>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let rx = db.broadcaster.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(|result| match result {
         Ok(msg) => Some(Ok(Event::default().data(msg))),
-        // A lagged subscriber (fell behind the 1024-message buffer)
-        // just drops those messages rather than erroring the whole
-        // connection — matches broadcast::Receiver's documented
-        // behavior and keeps the SSE stream alive.
         Err(_) => None,
     });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// ── admin: user management ─────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct CreateUserRequest {
+    pub owner: String,
+    /// "admin" or "user" (or omitted — defaults to "user"). Only an
+    /// existing admin can create another admin; enforced below, not by
+    /// trusting this field alone.
+    pub role: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateUserResponse {
+    owner: String,
+    role: Role,
+    /// Shown exactly once. Not retrievable again — see core/user.rs.
+    token: String,
+}
+
+#[derive(Serialize)]
+struct UserSummary {
+    owner: String,
+    role: Role,
+}
+
+/// A simple 32-byte random token, hex-encoded. Not derived from
+/// anything guessable (time, pid, counters) — uses the OS RNG via
+/// `rand`'s thread-local generator.
+fn generate_token() -> String {
+    use rand::Rng;
+    let bytes: [u8; 32] = rand::thread_rng().gen();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn create_user(
+    State(db): State<Arc<Database>>,
+    Extension(identity): Extension<AuthIdentity>,
+    Json(payload): Json<CreateUserRequest>,
+) -> impl IntoResponse {
+    if !identity.is_admin() {
+        return (StatusCode::FORBIDDEN, "admin only").into_response();
+    }
+
+    let role = match payload.role.as_deref() {
+        Some("admin") => Role::Admin,
+        Some("user") | None => Role::User,
+        Some(other) => {
+            return (StatusCode::BAD_REQUEST, format!("unknown role {other:?} — use \"admin\" or \"user\"")).into_response();
+        }
+    };
+
+    let token = generate_token();
+    let record = UserRecord { token_hash: hash_token(&token), owner: payload.owner.clone(), role };
+
+    let mut engine = db.engine.write().expect("storage engine lock poisoned");
+    match engine.insert_user(record) {
+        Ok(()) => {
+            drop(engine);
+            db.publish(
+                serde_json::json!({"event": "user_created", "owner": payload.owner, "created_by": identity.owner}).to_string(),
+            );
+            (StatusCode::CREATED, Json(CreateUserResponse { owner: payload.owner, role, token })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn list_users(
+    State(db): State<Arc<Database>>,
+    Extension(identity): Extension<AuthIdentity>,
+) -> impl IntoResponse {
+    if !identity.is_admin() {
+        return (StatusCode::FORBIDDEN, "admin only").into_response();
+    }
+    let engine = db.engine.read().expect("storage engine lock poisoned");
+    let users: Vec<UserSummary> = engine
+        .list_users()
+        .into_iter()
+        .map(|u| UserSummary { owner: u.owner.clone(), role: u.role })
+        .collect();
+    (StatusCode::OK, Json(users)).into_response()
+}
+
+/// Revokes every persistent user record owned by `owner`. Note this
+/// only reaches persistent (admin-created) users — it cannot revoke a
+/// static ENOCHIAN_TOKENS bootstrap identity, since those aren't stored
+/// here at all. Removing one of those means editing the env var and
+/// restarting.
+async fn revoke_user(
+    State(db): State<Arc<Database>>,
+    Path(owner): Path<String>,
+    Extension(identity): Extension<AuthIdentity>,
+) -> impl IntoResponse {
+    if !identity.is_admin() {
+        return (StatusCode::FORBIDDEN, "admin only").into_response();
+    }
+
+    let mut engine = db.engine.write().expect("storage engine lock poisoned");
+    let hashes: Vec<String> = engine
+        .list_users()
+        .into_iter()
+        .filter(|u| u.owner == owner)
+        .map(|u| u.token_hash.clone())
+        .collect();
+
+    if hashes.is_empty() {
+        return (StatusCode::NOT_FOUND, "no persistent user with that owner").into_response();
+    }
+
+    for hash in &hashes {
+        if let Err(e) = engine.revoke_user(hash) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+        }
+    }
+    drop(engine);
+    db.publish(serde_json::json!({"event": "user_revoked", "owner": owner}).to_string());
+    (StatusCode::NO_CONTENT, "").into_response()
 }
