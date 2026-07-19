@@ -42,7 +42,7 @@ impl StorageEngine {
             engine.nodes.insert(node.address.clone(), node);
         }
 
-        for (_offset, edge) in binary::read_all_records::<Edge>(binary::EDGES_PATH)? {
+        for (_offset, edge) in binary::read_all_records::<Edge>(&binary::edges_path())? {
             engine.index_edge(edge);
         }
 
@@ -108,7 +108,7 @@ impl StorageEngine {
         }
 
         wal::log(format!("EDGE {} -{}-> {}", edge.from, edge.kind, edge.to));
-        binary::append_record(binary::EDGES_PATH, &edge).map_err(|e| e.to_string())?;
+        binary::append_record(&binary::edges_path(), &edge).map_err(|e| e.to_string())?;
         self.index_edge(edge);
         Ok(())
     }

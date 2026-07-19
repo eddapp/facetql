@@ -179,3 +179,56 @@ Same list as the v0.2 notes, minus general node/edge querying (now done):
 edge deletion, real multi-node-and-edge transactions beyond the
 create-with-edges special case, TLS, encryption at rest, WAL-replay-based
 crash recovery, and any kind of schema validation on `data` itself.
+
+## v0.4 checkpoint — installable as a real binary, not just `cargo run` from the repo
+
+### Added
+
+- **`enochian init` / `enochian start [--port N]` CLI**, via `clap`. Running
+  the binary with no subcommand still just starts the server (backward
+  compatible with every prior checkpoint's behavior).
+- **Configurable data directory** (`config.rs`), defaulting to `~/.enochian`
+  instead of the current working directory. Every storage module
+  (`binary.rs`, `wal.rs`, `tombstone.rs`, `recovery.rs`) now reads/writes
+  through this instead of hardcoded `"enochian.data"`-style literals in the
+  repo root — the thing that made this feel like a dev script instead of an
+  installed service. Overridable via `--data-dir` or `ENOCHIAN_DATA_DIR`.
+  Verified live: `--data-dir /tmp/enochian-test-data start --port 9090`
+  correctly isolates its data files and serves on the requested port.
+- **`.github/workflows/release.yml`** — on any `v*` tag push, builds native
+  binaries on GitHub's own macOS, Linux, and Windows runners (no
+  cross-compilation — each OS builds itself) and attaches them to a GitHub
+  Release. **I was not able to actually trigger or watch this workflow run**
+  — that requires a real push to GitHub, which I don't have access to do.
+  It follows the standard, widely-used pattern for this
+  (`dtolnay/rust-toolchain` + a build matrix + `softprops/action-gh-release`),
+  and the Rust code itself is confirmed to build with `cargo build --release`
+  in this checkpoint, but the workflow YAML itself is unverified until
+  someone pushes a tag and watches it actually run. Check the Actions tab
+  after the first tag push before assuming it's correct.
+- **`install.sh`** — one-line `curl | sh` installer for macOS/Linux that
+  detects OS/arch and pulls the matching release asset. Depends on the
+  release workflow above actually publishing binaries with the exact asset
+  names it expects (`enochian-macos-arm64`, `enochian-linux-x86_64`, etc.) —
+  those two files need to stay in sync if either changes.
+- **README rewritten** with real install instructions per platform, CLI
+  reference, and a pointer to this file and `API_REFERENCE.md`.
+
+### Still NOT done
+
+Everything from the v0.3 notes, plus:
+
+- **No LICENSE file.** Flagged in the README. This is a decision for you to
+  make (MIT/Apache-2.0 are the usual choices for something meant to be
+  broadly downloaded and built on), not something to pick by default.
+- **No Homebrew formula / winget / apt package** — the install script and
+  raw `.exe` download are real but one step below what "brew install
+  enochian" would be. Worth doing once the release workflow is confirmed
+  working and there's an actual version people are installing.
+- **No Docker image** — mentioned early in planning ("docker run
+  enochiandb") but not built. Given a working release binary now exists,
+  a minimal Dockerfile (copy the linux-x86_64 binary, expose 8080, set
+  ENOCHIAN_DATA_DIR to a volume mount) is a small follow-up, not a big one.
+- **The release workflow is genuinely unverified** — see above. Don't
+  advertise "download and install" publicly until a real tag has been
+  pushed and the resulting release actually has working binaries attached.

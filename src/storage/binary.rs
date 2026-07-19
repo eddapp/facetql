@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use crate::core::node::Node;
+use crate::config;
 
 /// Appends any serializable record to `path` as a length-prefixed
 /// bincode record and returns the byte offset it was written at.
@@ -12,7 +13,7 @@ use crate::core::node::Node;
 /// (nodes) and `enochian.edges` (relationships) instead of duplicating
 /// this logic per record type. The format itself is unchanged from the
 /// v0.1 checkpoint — this is a refactor, not a migration.
-pub fn append_record<T: Serialize>(path: &str, record: &T) -> std::io::Result<u64> {
+pub fn append_record<T: Serialize>(path: &std::path::Path, record: &T) -> std::io::Result<u64> {
     let bytes = bincode::serialize(record).expect("failed to serialize record");
     let len = bytes.len() as u32;
 
@@ -33,7 +34,7 @@ pub fn append_record<T: Serialize>(path: &str, record: &T) -> std::io::Result<u6
 /// Kept for future point-reads once a dataset outgrows an in-memory
 /// index — reads today go through load()/read_all_records() at startup.
 #[allow(dead_code)]
-pub fn read_record_at<T: DeserializeOwned>(path: &str, offset: u64) -> std::io::Result<T> {
+pub fn read_record_at<T: DeserializeOwned>(path: &std::path::Path, offset: u64) -> std::io::Result<T> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
 
@@ -54,7 +55,7 @@ pub fn read_record_at<T: DeserializeOwned>(path: &str, offset: u64) -> std::io::
 /// later record for the same key is the newer value — callers rebuild
 /// state by letting later entries overwrite earlier ones. Returns an
 /// empty list if the file doesn't exist yet (first run).
-pub fn read_all_records<T: DeserializeOwned>(path: &str) -> std::io::Result<Vec<(u64, T)>> {
+pub fn read_all_records<T: DeserializeOwned>(path: &std::path::Path) -> std::io::Result<Vec<(u64, T)>> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -89,17 +90,25 @@ pub fn read_all_records<T: DeserializeOwned>(path: &str) -> std::io::Result<Vec<
 /// kept so call sites that only deal with nodes (the common case) don't
 /// need to name the storage path or turbofish the type at every call.
 pub fn append_node(node: &Node) -> std::io::Result<u64> {
-    append_record(NODES_PATH, node)
+    append_record(&nodes_path(), node)
 }
 
 #[allow(dead_code)]
 pub fn read_node_at(offset: u64) -> std::io::Result<Node> {
-    read_record_at(NODES_PATH, offset)
+    read_record_at(&nodes_path(), offset)
 }
 
 pub fn read_all() -> std::io::Result<Vec<(u64, Node)>> {
-    read_all_records(NODES_PATH)
+    read_all_records(&nodes_path())
 }
 
-pub const NODES_PATH: &str = "enochian.data";
-pub const EDGES_PATH: &str = "enochian.edges";
+/// Full paths under the configured data directory (see `config.rs`) —
+/// these replace what used to be hardcoded "enochian.data" /
+/// "enochian.edges" literals in the repo root.
+pub fn nodes_path() -> std::path::PathBuf {
+    config::data_file("enochian.data")
+}
+
+pub fn edges_path() -> std::path::PathBuf {
+    config::data_file("enochian.edges")
+}

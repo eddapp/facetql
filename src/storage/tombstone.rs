@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-
-const TOMBSTONES_PATH: &str = "enochian.tombstones";
+use crate::config;
 
 /// Deletes in an append-only log can't remove bytes that are already
 /// written — the v0.1 checkpoint had no delete route at all for this
@@ -16,14 +15,14 @@ pub fn append_tombstone(address: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(TOMBSTONES_PATH)?;
+        .open(config::data_file("enochian.tombstones"))?;
     writeln!(file, "{address}")
 }
 
 /// Reads every tombstoned address. Order doesn't matter here — a
 /// tombstone is permanent in v0.1 (no "un-delete"), so a set is enough.
 pub fn read_tombstones() -> std::io::Result<HashSet<String>> {
-    let file = match std::fs::File::open(TOMBSTONES_PATH) {
+    let file = match std::fs::File::open(config::data_file("enochian.tombstones")) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(e) => return Err(e),
