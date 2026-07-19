@@ -1,11 +1,12 @@
 [package]
 name = "enochian"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 
 [dependencies]
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 bincode = "1.3"

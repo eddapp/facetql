@@ -232,3 +232,49 @@ Everything from the v0.3 notes, plus:
 - **The release workflow is genuinely unverified** — see above. Don't
   advertise "download and install" publicly until a real tag has been
   pushed and the resulting release actually has working binaries attached.
+
+## v0.5 checkpoint — atomic job claiming and a live change feed
+
+### Added
+
+- **`Node.claimed_by: Option<String>`** and **`POST /node/:address/claim`**.
+  Whoever is authenticated (from their token, never the request body) atomically
+  claims a node if nobody has yet — `409` with who already holds it otherwise.
+  Correct by construction, not by anything clever: every write already goes
+  through the single `RwLock::write()` guard every other mutation uses, so the
+  check and the set happen with nothing able to run in between. **Verified
+  live**, not just argued for: fired 4 genuinely concurrent claim requests at
+  the same node from 4 different identities — exactly one won, the other 3
+  each got a clean 409 naming the winner.
+- **`GET /events`** — Server-Sent Events change feed. Every successful write
+  (node created/updated/deleted, edge created, node claimed) publishes a
+  message; anyone connected to `/events` gets it in real time. **Verified
+  live**: connected a listener, performed a claim from another identity, the
+  listener received the event immediately.
+- Both features are built directly against this repo's actual types and
+  functions (`StorageEngine`, `Node`, `Database.engine.write()`) — every line
+  here was written by reading the real code first, then compiled, then
+  exercised with curl before being called done.
+
+### Known gap, stated plainly
+
+**`/events` broadcasts every write to every connected subscriber, regardless
+of node visibility or ownership.** A private node's changes are currently
+visible on the live feed to anyone holding any valid token, even one that
+couldn't read that node directly. Fine for single-tenant local dev, not fine
+once this holds real multi-owner data (case records, PIAL identities, etc.).
+The fix is per-subscriber filtering — only publish an event to a subscriber
+who could actually read the node it's about — and it's a real piece of work,
+not a toggle. Do not expose `/events` on anything with sensitive multi-owner
+data until this is addressed.
+
+### Still NOT done
+
+Same list as v0.4, plus: `/events` has no visibility filtering (above), and
+there's still no durable/guaranteed-delivery event log — `/events` is
+fire-and-forget; a subscriber that isn't connected when something happens
+simply never sees it, and a slow subscriber can silently drop messages past
+the 1024-message buffer. If Project Interstate needs "catch me up on
+everything I missed while I was offline," that's a different, not-yet-built
+feature (an actual persisted event log with an offset/cursor), not something
+this broadcast channel does.

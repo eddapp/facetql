@@ -1,9 +1,18 @@
 use std::sync::{Arc, RwLock};
+use tokio::sync::broadcast;
 use crate::storage::engine::StorageEngine;
 use crate::core::generator;
 
 pub struct Database {
     pub engine: RwLock<StorageEngine>,
+    /// Live change feed. Every successful write publishes a message here;
+    /// anyone connected to GET /events gets it immediately. 1024-message
+    /// buffer means a slow subscriber can fall behind that far before it
+    /// starts missing messages (tokio::sync::broadcast's designed
+    /// behavior) — fine for "refresh the UI," not fine if a consumer
+    /// needs a guaranteed-delivery log of every change; that's a
+    /// different, not-yet-built feature (see SECURITY_NOTES.md).
+    pub broadcaster: broadcast::Sender<String>,
 }
 
 impl Database {
@@ -27,8 +36,20 @@ impl Database {
             }
         }
 
+        let (broadcaster, _rx) = broadcast::channel(1024);
+
         Arc::new(Self {
             engine: RwLock::new(engine),
+            broadcaster,
         })
+    }
+
+    /// Publishes one change-feed message. `_ =` on the send result is
+    /// intentional and documented, not an oversight: broadcast::send
+    /// only errors when there are zero subscribers, which is the normal
+    /// case when nobody's listening on /events yet — that's not a
+    /// failure, it just means the message had no one to deliver to.
+    pub fn publish(&self, message: String) {
+        let _ = self.broadcaster.send(message);
     }
 }

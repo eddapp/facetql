@@ -29,6 +29,17 @@ pub struct Node {
     pub kind: String,
     pub data: String,
     pub owner: String,
+    /// Set by `POST /node/:address/claim` — see storage/engine.rs `claim()`.
+    /// Deliberately a real field, not something encoded inside `data` and
+    /// checked with string matching: a job-queue "is this already claimed"
+    /// check needs to be exact and type-safe, not dependent on `data`
+    /// happening to contain valid JSON with a particular shape.
+    /// NOTE: this is another breaking change to the on-disk format, same
+    /// as when `kind` was added — bincode is a fixed binary layout, so
+    /// `#[serde(default)]`-style "missing field is fine" behavior does
+    /// NOT apply here the way it would for JSON. A pre-this-change
+    /// `enochian.data` will fail to deserialize.
+    pub claimed_by: Option<String>,
     pub visibility: Visibility,
 }
 
@@ -41,6 +52,7 @@ impl Node {
             kind,
             data: String::new(),
             owner,
+            claimed_by: None,
             visibility: Visibility::Private,
         }
     }

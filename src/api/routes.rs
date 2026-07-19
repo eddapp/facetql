@@ -4,16 +4,19 @@ use axum::{
     extract::{State, Json, Path, Extension, Query},
     http::StatusCode,
     middleware,
-    response::IntoResponse,
+    response::{IntoResponse, sse::{Event, Sse, KeepAlive}},
 };
 use std::sync::Arc;
+use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
 use crate::database::Database;
 use crate::core::node::{Node, Visibility};
 use crate::core::edge::Edge;
 use crate::core::coordinate::Coordinate;
 use crate::auth::{auth_middleware, AuthOwner};
+use crate::storage::engine::ClaimError;
 
 #[derive(Deserialize)]
 pub struct EdgeSpec {
@@ -31,10 +34,6 @@ pub struct CreateNodeRequest {
     pub q: u8,
     pub data: String,
     pub public: Option<bool>,
-    /// Optional outgoing edges to create atomically alongside the node
-    /// — see StorageEngine::insert_with_edges. Most application writes
-    /// are "create this thing and link it to that thing"; this lets a
-    /// client do it in one round trip instead of two.
     #[serde(default)]
     pub edges: Vec<EdgeSpec>,
 }
@@ -52,8 +51,6 @@ pub struct CreateEdgeRequest {
     pub kind: String,
 }
 
-/// Query params for GET /nodes. All optional — no filters returns every
-/// node the requester can read (own + public), capped by `limit`.
 #[derive(Deserialize)]
 pub struct QueryParams {
     pub kind: Option<String>,
@@ -81,10 +78,12 @@ pub fn create_router(db: Arc<Database>) -> Router {
         .route("/node/:address", put(update_node))
         .route("/node/:address", delete(delete_node))
         .route("/node/:address/owned", get(list_owned))
+        .route("/node/:address/claim", post(claim_node))
         .route("/nodes", get(query_nodes))
         .route("/edge", post(create_edge))
         .route("/node/:address/edges/out", get(get_edges_out))
         .route("/node/:address/edges/in", get(get_edges_in))
+        .route("/events", get(subscribe_events))
         .route_layer(middleware::from_fn(auth_middleware))
         .with_state(db);
 
@@ -95,32 +94,36 @@ async fn home() -> String {
     "Enochian Online".to_string()
 }
 
-/// `owner` is never read from the request body — see `auth::AuthOwner`.
-/// A client authenticates as whoever their token maps to and every
-/// node/edge they create is owned by that identity.
 async fn create_node(
     State(db): State<Arc<Database>>,
     Extension(AuthOwner(owner)): Extension<AuthOwner>,
     Json(payload): Json<CreateNodeRequest>,
 ) -> impl IntoResponse {
     let coordinate = Coordinate::new(payload.x, payload.y, payload.z, payload.q);
-    let mut node = Node::new(coordinate, payload.address.clone(), payload.kind, owner);
+    let mut node = Node::new(coordinate, payload.address.clone(), payload.kind.clone(), owner);
     node.data = payload.data;
     if payload.public.unwrap_or(false) {
         node.visibility = Visibility::Public;
     }
 
     let address = node.address.clone();
+    let kind = payload.kind;
     let edge_targets: Vec<(String, String)> =
         payload.edges.into_iter().map(|e| (e.to, e.kind)).collect();
 
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
     match engine.insert_with_edges(node, edge_targets) {
-        Ok(edges_created) => (
-            StatusCode::CREATED,
-            Json(CreateNodeResponse { address, edges_created }),
-        )
-            .into_response(),
+        Ok(edges_created) => {
+            drop(engine);
+            db.publish(
+                serde_json::json!({"event": "node_created", "address": address, "kind": kind}).to_string(),
+            );
+            (
+                StatusCode::CREATED,
+                Json(CreateNodeResponse { address, edges_created }),
+            )
+                .into_response()
+        }
         Err((e, edges_created_before_failure)) => (
             StatusCode::BAD_REQUEST,
             Json(CreateNodeError { error: e, edges_created_before_failure }),
@@ -144,9 +147,6 @@ async fn get_node(
     }
 }
 
-/// `PUT /node/:address` — enforces `can_write` (owner-only), then
-/// re-inserts under the same address, which StorageEngine::insert
-/// treats as an overwrite of the live value.
 async fn update_node(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
@@ -171,7 +171,11 @@ async fn update_node(
     }
 
     match engine.insert(updated) {
-        Ok(()) => (StatusCode::OK, "Node updated").into_response(),
+        Ok(()) => {
+            drop(engine);
+            db.publish(serde_json::json!({"event": "node_updated", "address": address}).to_string());
+            (StatusCode::OK, "Node updated").into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
@@ -193,8 +197,39 @@ async fn delete_node(
     }
 
     match engine.delete(&address) {
-        Ok(()) => (StatusCode::NO_CONTENT, "").into_response(),
+        Ok(()) => {
+            drop(engine);
+            db.publish(serde_json::json!({"event": "node_deleted", "address": address}).to_string());
+            (StatusCode::NO_CONTENT, "").into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// The atomic claim endpoint. `worker` is the authenticated caller
+/// (from the token), never taken from the request body — same
+/// ownership-authenticity rule as every other write. Safe because the
+/// whole check-then-set happens while holding the one write lock every
+/// mutation already goes through — see StorageEngine::claim.
+async fn claim_node(
+    State(db): State<Arc<Database>>,
+    Path(address): Path<String>,
+    Extension(AuthOwner(worker)): Extension<AuthOwner>,
+) -> impl IntoResponse {
+    let mut engine = db.engine.write().expect("storage engine lock poisoned");
+    match engine.claim(&address, &worker) {
+        Ok(()) => {
+            drop(engine);
+            db.publish(
+                serde_json::json!({"event": "node_claimed", "address": address, "worker": worker}).to_string(),
+            );
+            (StatusCode::OK, "claimed").into_response()
+        }
+        Err(ClaimError::NotFound) => (StatusCode::NOT_FOUND, "node not found").into_response(),
+        Err(ClaimError::AlreadyClaimed(by)) => {
+            (StatusCode::CONFLICT, format!("already claimed by {by}")).into_response()
+        }
+        Err(ClaimError::StorageError(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -207,11 +242,6 @@ async fn list_owned(
     (StatusCode::OK, Json(owned)).into_response()
 }
 
-/// `GET /nodes?kind=Goal&owner=alice&limit=50&offset=0` — the route
-/// that makes this usable like an application database instead of a
-/// pure key-value store. `limit` defaults to 50 and is capped at 500 so
-/// one request can't be used to walk the entire dataset; paginate with
-/// `offset` for more.
 async fn query_nodes(
     State(db): State<Arc<Database>>,
     Extension(AuthOwner(requester)): Extension<AuthOwner>,
@@ -235,11 +265,17 @@ async fn create_edge(
     Extension(AuthOwner(owner)): Extension<AuthOwner>,
     Json(payload): Json<CreateEdgeRequest>,
 ) -> impl IntoResponse {
-    let edge = Edge::new(payload.from, payload.to, payload.kind, owner);
+    let edge = Edge::new(payload.from.clone(), payload.to.clone(), payload.kind.clone(), owner);
 
     let mut engine = db.engine.write().expect("storage engine lock poisoned");
     match engine.insert_edge(edge) {
-        Ok(()) => (StatusCode::CREATED, "Edge created").into_response(),
+        Ok(()) => {
+            drop(engine);
+            db.publish(
+                serde_json::json!({"event": "edge_created", "from": payload.from, "to": payload.to, "kind": payload.kind}).to_string(),
+            );
+            (StatusCode::CREATED, "Edge created").into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -272,4 +308,33 @@ async fn get_edges_in(
         Some(_) => (StatusCode::FORBIDDEN, "not authorized to read this node's edges").into_response(),
         None => (StatusCode::NOT_FOUND, "node not found").into_response(),
     }
+}
+
+/// The live megaphone. Connect with `curl -N` or `EventSource` and
+/// every subsequent write anywhere in the database shows up here as an
+/// SSE event.
+///
+/// KNOWN GAP, stated plainly: this broadcasts every write to every
+/// connected subscriber regardless of Node visibility/ownership. A
+/// private node's changes are currently visible on this feed to anyone
+/// holding any valid token. That's fine for a single-tenant dev setup
+/// and NOT fine once this holds real multi-owner data — per-subscriber
+/// filtering (only publish events for nodes the subscriber can read)
+/// is the needed follow-up before this is safe for that. See
+/// SECURITY_NOTES.md.
+async fn subscribe_events(
+    State(db): State<Arc<Database>>,
+    Extension(AuthOwner(_requester)): Extension<AuthOwner>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = db.broadcaster.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
+        Ok(msg) => Some(Ok(Event::default().data(msg))),
+        // A lagged subscriber (fell behind the 1024-message buffer)
+        // just drops those messages rather than erroring the whole
+        // connection — matches broadcast::Receiver's documented
+        // behavior and keeps the SSE stream alive.
+        Err(_) => None,
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }

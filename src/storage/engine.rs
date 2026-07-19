@@ -6,6 +6,25 @@ use crate::storage::index::Index;
 use crate::storage::tombstone;
 use crate::storage::wal;
 
+#[derive(Debug)]
+pub enum ClaimError {
+    NotFound,
+    /// Carries who already holds the claim, so the caller can report
+    /// something more useful than a bare 409.
+    AlreadyClaimed(String),
+    StorageError(String),
+}
+
+impl std::fmt::Display for ClaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClaimError::NotFound => write!(f, "node not found"),
+            ClaimError::AlreadyClaimed(by) => write!(f, "already claimed by {by}"),
+            ClaimError::StorageError(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 pub struct StorageEngine {
     pub nodes: HashMap<String, Node>,
     pub index: Index,
@@ -79,6 +98,31 @@ impl StorageEngine {
 
     pub fn get(&self, address: &str) -> Option<&Node> {
         self.nodes.get(address)
+    }
+
+    /// Atomically claims a node for `worker` — the job-queue "hand this to
+    /// exactly one worker" primitive. Correct *because* it does nothing
+    /// clever: `StorageEngine` is only ever reached through
+    /// `Database.engine.write()`, which is a single `RwLock` held for the
+    /// whole handler (see api/routes.rs) — so by the time this function
+    /// runs, no other request can be touching storage at all. There's no
+    /// gap between checking `claimed_by` and setting it, because nothing
+    /// else can run in between. That's the entire mechanism; it doesn't
+    /// need row locks or compare-and-swap primitives on top of what's
+    /// already true about how every write reaches this engine.
+    pub fn claim(&mut self, address: &str, worker: &str) -> Result<(), ClaimError> {
+        let mut node = match self.nodes.get(address) {
+            Some(n) => n.clone(),
+            None => return Err(ClaimError::NotFound),
+        };
+
+        if let Some(existing) = &node.claimed_by {
+            return Err(ClaimError::AlreadyClaimed(existing.clone()));
+        }
+
+        node.claimed_by = Some(worker.to_string());
+        self.insert(node).map_err(ClaimError::StorageError)?;
+        Ok(())
     }
 
     /// Tombstones a node so it no longer appears live, per the
