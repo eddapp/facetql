@@ -37,14 +37,19 @@ cargo build --release
 
 ```bash
 enochian init          # creates ~/.enochian
-ENOCHIAN_TOKENS="mytoken:myself" enochian start
+ENOCHIAN_TOKENS="mytoken:myself:admin" ENOCHIAN_MASTER_KEY="$(openssl rand -hex 32)" enochian start
 ```
 
 The server listens on port 8080 by default. Every request needs an
 `x-api-key` header matching a token from `ENOCHIAN_TOKENS`
-(`token1:alice,token2:bob` — one token per identity). See
-[`API_REFERENCE.md`](./API_REFERENCE.md) for the full HTTP API: creating and
-querying nodes, relationships between them, auth, and what's not built yet.
+(`token1:alice,token2:bob:admin` — one token per identity, `:admin`
+marks a bootstrap identity as an admin). All data on disk is encrypted
+with `ENOCHIAN_MASTER_KEY` (AES-256-GCM) — generate a real one with
+`openssl rand -hex 32` and keep it safe; losing it means losing access
+to everything encrypted with it, and running without one falls back to
+an insecure, publicly-known dev key (a loud warning prints every time
+that happens). See [`API_REFERENCE.md`](./API_REFERENCE.md) for the
+full HTTP API.
 
 ```bash
 curl -X POST http://localhost:8080/node \

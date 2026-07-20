@@ -4,18 +4,24 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use crate::core::node::Node;
 use crate::config;
+use crate::crypto;
 
-/// Appends any serializable record to `path` as a length-prefixed
-/// bincode record and returns the byte offset it was written at.
+/// Appends any serializable record to `path`, encrypted at rest
+/// (AES-256-GCM, see crypto.rs), as a length-prefixed blob, and returns
+/// the byte offset it was written at. The length prefix covers the
+/// encrypted blob (nonce + ciphertext + auth tag), not the plaintext —
+/// callers on the read side don't need to know or care, they just get
+/// the same bytes back through `crypto::decrypt`.
 ///
-/// Generalized from the original node-only `append_node` so the same
-/// append-only, offset-indexed format backs both `enochian.data`
-/// (nodes) and `enochian.edges` (relationships) instead of duplicating
-/// this logic per record type. The format itself is unchanged from the
-/// v0.1 checkpoint — this is a refactor, not a migration.
+/// This is a breaking format change from every prior checkpoint's
+/// `enochian.data`/`enochian.edges`/`enochian.users` — those files were
+/// plaintext bincode; this reads and writes encrypted blobs. A
+/// pre-encryption data file will fail to decrypt (loudly, not
+/// silently) if loaded under this version.
 pub fn append_record<T: Serialize>(path: &std::path::Path, record: &T) -> std::io::Result<u64> {
     let bytes = bincode::serialize(record).expect("failed to serialize record");
-    let len = bytes.len() as u32;
+    let encrypted = crypto::encrypt(&bytes);
+    let len = encrypted.len() as u32;
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -25,7 +31,7 @@ pub fn append_record<T: Serialize>(path: &std::path::Path, record: &T) -> std::i
     let offset = file.metadata()?.len();
 
     file.write_all(&len.to_le_bytes())?;
-    file.write_all(&bytes)?;
+    file.write_all(&encrypted)?;
 
     Ok(offset)
 }
@@ -45,8 +51,10 @@ pub fn read_record_at<T: DeserializeOwned>(path: &std::path::Path, offset: u64) 
     let mut data_buf = vec![0u8; len];
     file.read_exact(&mut data_buf)?;
 
-    let record: T = bincode::deserialize(&data_buf)
-        .expect("failed to deserialize record — file may be corrupted");
+    let decrypted = crypto::decrypt(&data_buf)
+        .unwrap_or_else(|e| panic!("failed to decrypt record at offset {offset} in {}: {e}", path.display()));
+    let record: T = bincode::deserialize(&decrypted)
+        .expect("failed to deserialize decrypted record — file may be corrupted");
     Ok(record)
 }
 
@@ -76,8 +84,15 @@ pub fn read_all_records<T: DeserializeOwned>(path: &std::path::Path) -> std::io:
         let mut data_buf = vec![0u8; record_len];
         file.read_exact(&mut data_buf)?;
 
-        let record: T = bincode::deserialize(&data_buf)
-            .expect("failed to deserialize record during recovery — file may be corrupted");
+        let decrypted = crypto::decrypt(&data_buf).unwrap_or_else(|e| {
+            panic!(
+                "failed to decrypt record at offset {offset} in {}: {e} — wrong \
+                 ENOCHIAN_MASTER_KEY, or this file predates encryption at rest",
+                path.display()
+            )
+        });
+        let record: T = bincode::deserialize(&decrypted)
+            .expect("failed to deserialize decrypted record during recovery — file may be corrupted");
 
         records.push((offset, record));
         offset += 4 + record_len as u64;

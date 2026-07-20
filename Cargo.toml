@@ -1,6 +1,6 @@
 [package]
 name = "enochian"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 
 [dependencies]
@@ -16,6 +16,7 @@ digest = "=0.10.7"
 block-buffer = "=0.10.4"
 rand = "0.8"
 tower-http = { version = "0.5", features = ["cors"] }
+aes-gcm = "0.10"
 tokio-postgres = { version = "=0.7.10", features = ["with-chrono-0_4"] }
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"] }

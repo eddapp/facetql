@@ -6,6 +6,8 @@ mod database;
 mod auth;
 mod config;
 mod importer;
+mod crypto;
+// mod importer;
 
 use api::routes::create_router;
 use database::Database;

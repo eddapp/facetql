@@ -460,3 +460,52 @@ a CORS preflight)
   and the SSE query-param path). This is meant to be the seed you
   extend into Project Interstate's actual frontend, not a finished
   product.
+
+## v0.10 checkpoint — Pillar 2: encryption at rest
+
+### Added, verified live
+
+- **AES-256-GCM encryption for every data file**: `enochian.data`,
+  `enochian.edges`, `enochian.users`, `enochian.wal`, and
+  `enochian.tombstones` — not just the two files originally named, since
+  addresses and operation logs are readable data too, not just the `data`
+  field. A fresh random 12-byte nonce per record; GCM's authentication tag
+  means tampering is detected on decrypt, not silently accepted.
+- **`ENOCHIAN_MASTER_KEY`** — a 64-hex-character (32-byte) key. If unset,
+  falls back to an obviously-fake all-zero dev key with a loud warning on
+  every boot, same pattern as the dev API token. Generate a real one with
+  `openssl rand -hex 32`.
+- **Verified live, all three real scenarios**:
+  1. No key set → dev key warning printed, data still round-trips correctly through the API (encrypted on disk, transparently decrypted on read)
+  2. Real key set, server restarted with the *same* key → data persists and decrypts correctly
+  3. Real key set, server restarted with the *wrong* key → **fails loudly and exits** (a panic with a clear "wrong key or corrupted data" message), rather than silently returning garbage. This is the correct fail-closed behavior for a security feature — verified the process actually exits, not just logs a warning and limps on.
+- Confirmed directly: grepped the raw bytes of `enochian.data` and
+  `enochian.wal` for a known plaintext secret written through the API —
+  not found in either file. A hex dump of `enochian.data` looks like
+  random noise, not readable JSON/bincode.
+
+### Breaking change, stated plainly
+
+Every data file's on-disk format changed — this is not backward
+compatible with any prior checkpoint's unencrypted files. A pre-v0.10
+`enochian.data`/`enochian.wal`/etc. will fail to decrypt (loudly) if
+loaded under this version. There's no migration path built for this yet;
+if there's real data in a pre-encryption deployment, it needs to be
+exported and re-imported, not just upgraded in place.
+
+### Known gaps, stated plainly
+
+- **No key rotation.** Changing `ENOCHIAN_MASTER_KEY` makes every existing
+  record unreadable — there's no re-encrypt-under-a-new-key utility.
+- **No external KMS integration** — the key is a single env var, not
+  pulled from AWS KMS/HashiCorp Vault/etc. Fine for a single-node
+  deployment, a real gap for anything wanting managed key rotation or
+  hardware-backed key storage.
+- **No secure memory wiping** — the key and decrypted plaintext sit in
+  regular process memory like anything else; nothing scrubs it on
+  drop. A memory dump of a running process would expose both.
+- **Noisy boot output** — if an old/incompatible WAL exists, recovery
+  prints one warning line per undecryptable entry, which got extremely
+  verbose in testing (156 lines for the genesis grid alone). Cosmetic,
+  not a correctness issue, but worth summarizing ("skipped N
+  undecryptable WAL lines") rather than printing each one individually.
