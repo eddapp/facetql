@@ -429,3 +429,34 @@ resolution error is actually a good sign — it means your toolchain
 handles this dependency graph fine; this was a real missing-dependency
 bug on my end, not an environment issue on yours. Please run
 `cargo build` again and let me know if anything else surfaces.
+
+## v0.9 checkpoint — CORS, browser-compatible SSE auth, and a working starter console
+
+Prompted by wanting something to actually start building a website with,
+not another backend-only pillar.
+
+### Added, verified live via real fetch() calls (not curl this time — an
+actual Node process making the same requests a browser would, including
+a CORS preflight)
+
+- **CORS**, permissive (`Access-Control-Allow-Origin: *`) so a page served
+  from a different origin/port can call this API at all. **Explicitly
+  dev-only** — narrow `cors_layer()` in `api/routes.rs` to your real
+  frontend's actual origin before this is public.
+- **`GET /events` now accepts `?key=<token>` as a fallback when the
+  `x-api-key` header is absent.** This exists for one specific reason:
+  browser `EventSource` cannot set custom headers at all — there's no
+  way to open a live SSE connection from a plain browser page otherwise.
+  Real tradeoff, stated plainly: a token in a URL can land in server
+  access logs or proxy logs in a way a header wouldn't. Verified live
+  both directions — a valid `?key=` connects and receives real-time
+  events, no key at all is still a clean 401.
+- **`enochian-console.html`** (shipped alongside, not inside, the repo
+  zip) — a small single-file starter site: connect with a server URL +
+  token, create nodes, create edges, query by kind/owner, and watch the
+  live event feed. Every request it makes was run for real against a
+  live server before this was called done, using Node's built-in
+  `fetch` to exactly replicate what a browser sends (headers, body,
+  and the SSE query-param path). This is meant to be the seed you
+  extend into Project Interstate's actual frontend, not a finished
+  product.

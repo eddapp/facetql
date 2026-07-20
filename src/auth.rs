@@ -87,20 +87,47 @@ fn static_token_map() -> &'static HashMap<String, (String, Role)> {
     })
 }
 
-/// Checks the static bootstrap map first (cheap, no lock), then the
-/// persistent hashed user store (needs the storage engine's read lock —
-/// see StorageEngine::find_user_by_hash). Attaches `AuthIdentity` on
-/// success; 401 otherwise.
+/// Verifies the request's credential and, on success, attaches the
+/// resolved `AuthIdentity` before passing it on.
+///
+/// Checks the `x-api-key` header first — that's the normal path for
+/// every request type. Falls back to a `?key=` query parameter only if
+/// the header is absent. That fallback exists for exactly one reason:
+/// browser `EventSource` (what `GET /events` needs for live updates)
+/// cannot set custom headers at all — it's a real, documented
+/// limitation of the browser API, not an oversight here. The tradeoff,
+/// stated plainly: a token in a URL can end up in server access logs,
+/// browser history, or a reverse proxy's logs in a way a header
+/// wouldn't. That's a real security downgrade versus header-only auth,
+/// accepted here because there's no other way to authenticate a plain
+/// browser EventSource without a separate short-lived-token exchange
+/// flow (a real feature, not yet built). If `/events` starts carrying
+/// sensitive data, build that exchange flow before relying on this.
+/// Pulls a single value out of a raw query string (`req.uri().query()`),
+/// e.g. `query_param(Some("key=abc&x=1"), "key")` -> `Some("abc")`.
+/// Not URL-decoding beyond the basic case — tokens are opaque hex
+/// strings in this codebase (see `generate_token` in api/routes.rs), so
+/// there's nothing in a real token that would need percent-decoding.
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
 pub async fn auth_middleware(
     State(db): State<Arc<Database>>,
     headers: HeaderMap,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let provided = match headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+    let header_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    let query_key = header_key.is_none().then(|| query_param(req.uri().query(), "key")).flatten();
+
+    let provided = match header_key.or(query_key.as_deref()) {
         Some(v) => v,
         None => {
-            return (StatusCode::UNAUTHORIZED, "missing x-api-key header").into_response();
+            return (StatusCode::UNAUTHORIZED, "missing x-api-key header (or ?key= for SSE)").into_response();
         }
     };
 

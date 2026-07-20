@@ -72,6 +72,27 @@ struct CreateNodeError {
     edges_created_before_failure: Vec<Edge>,
 }
 
+use tower_http::cors::CorsLayer;
+
+/// Permissive by design for this checkpoint: any origin, any header,
+/// any of the methods this API actually uses. That's fine for local
+/// development against a browser page on a different origin/port — it
+/// is NOT fine for a production deployment, where this should be
+/// narrowed to the specific origin(s) your real frontend is served
+/// from. Flagged in SECURITY_NOTES.md; don't ship this permissive
+/// version to anything public.
+fn cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::DELETE,
+        ])
+        .allow_headers(tower_http::cors::Any)
+}
+
 pub fn create_router(db: Arc<Database>) -> Router {
     let protected = Router::new()
         .route("/node", post(create_node))
@@ -92,7 +113,7 @@ pub fn create_router(db: Arc<Database>) -> Router {
         .route_layer(middleware::from_fn_with_state(db.clone(), auth_middleware))
         .with_state(db);
 
-    Router::new().route("/", get(home)).merge(protected)
+    Router::new().route("/", get(home)).merge(protected).layer(cors_layer())
 }
 
 async fn home() -> String {

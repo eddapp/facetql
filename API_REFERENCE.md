@@ -139,11 +139,26 @@ from multiple identities; exactly one wins.
 Connect and keep the connection open (`curl -N`, or `EventSource` in a
 browser/native client). Every successful write anywhere in the database — 
 node created/updated/deleted, edge created, node claimed, user
-created/revoked — is pushed here as it happens.
+created/revoked, transaction committed — is pushed here as it happens.
+
+**Auth for this endpoint specifically:** browser `EventSource` can't set
+custom headers, so if `x-api-key` is absent this endpoint also accepts
+`?key=<token>` in the URL. Real security tradeoff: a token in a URL can
+end up in logs in a way a header wouldn't — use the header everywhere
+else, this fallback exists only because SSE from a browser has no other
+option today.
 
 **Known gap:** this is currently unfiltered — every connected subscriber
 sees every event regardless of node ownership/visibility. Do not point this
 at anything with sensitive multi-owner data yet; see `SECURITY_NOTES.md`.
+
+## CORS
+
+Enabled and permissive (`Access-Control-Allow-Origin: *`) so a browser
+page on any origin can call this API — needed for `enochian-console.html`
+(or any other browser-based client) to work at all during development.
+**Narrow this before running anything public** — see `cors_layer()` in
+`src/api/routes.rs`.
 
 ### `GET /nodes?kind=&owner=&limit=&offset=` — the query endpoint
 
