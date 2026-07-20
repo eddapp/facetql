@@ -61,7 +61,9 @@ curl -X POST http://localhost:8080/node \
 
 ```
 enochian [--data-dir PATH] init                          # create the data directory
-enochian [--data-dir PATH] start [--port N]               # run the server (default port 8080)
+enochian [--data-dir PATH] start [--port N]               # run the server (default port 8080, plain HTTP)
+enochian [--data-dir PATH] start [--port N] --tls-identity <file.p12> --tls-identity-password <pw>
+                                                             # run over HTTPS instead
 enochian                                                   # same as `start`, for convenience
 enochian [--data-dir PATH] backup <output_dir>             # copy data files out
 enochian [--data-dir PATH] restore <input_dir>             # copy data files back in (refuses to clobber existing data)
@@ -73,6 +75,15 @@ enochian import postgres --pg-url <url> --table <t> --kind <k> --token <token> [
 `ENOCHIAN_DATA_DIR`. `--port` is also settable via `ENOCHIAN_PORT`.
 `import postgres` needs a *running* `enochian start` to import into — it
 talks to the API, not the data files directly.
+
+For TLS, generate a dev certificate and package it as PKCS#12:
+```bash
+openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost"
+openssl pkcs12 -export -out identity.p12 -inkey key.pem -in cert.pem -passout pass:<pick-a-password>
+enochian start --tls-identity identity.p12 --tls-identity-password <that-password>
+```
+Without `--tls-identity`, the server runs plain HTTP — fine behind a
+reverse proxy that terminates TLS itself, not fine exposed directly.
 
 ## What this actually is right now
 

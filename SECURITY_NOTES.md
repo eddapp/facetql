@@ -509,3 +509,57 @@ exported and re-imported, not just upgraded in place.
   verbose in testing (156 lines for the genesis grid alone). Cosmetic,
   not a correctness issue, but worth summarizing ("skipped N
   undecryptable WAL lines") rather than printing each one individually.
+
+## v0.11 checkpoint — Pillar 3: TLS/HTTPS
+
+### Added, verified live
+
+- **Native HTTPS**: `enochian start --tls-identity <path.p12> --tls-identity-password <pw>`
+  serves HTTPS instead of HTTP. Verified end-to-end: generated a real
+  self-signed cert with `openssl req` + `openssl pkcs12`, started the
+  server with it, confirmed a plain HTTP request to that port fails,
+  confirmed a full authenticated API call (create a node) succeeds over
+  HTTPS, and independently confirmed the handshake itself with
+  `openssl s_client -connect ... -brief` — a real TLS 1.2 connection,
+  correct certificate CN, not just "the port answered."
+- Without `--tls-identity`, behavior is unchanged from every prior
+  checkpoint — plain HTTP, with a printed note that production traffic
+  should either use this flag or terminate TLS at a reverse proxy (nginx/
+  Caddy) in front of Enochian — both are legitimate, this just makes
+  native termination possible without forcing it.
+- **How this was actually built, because it matters for the next person
+  touching this code**: the "normal" approach (the `axum-server` crate)
+  turned out to have a real trait-bound incompatibility with this
+  project's exact resolved dependency versions — not a toolchain issue
+  this time, a genuine version conflict I could not resolve through
+  pinning. Rather than fight it further, `src/tls_server.rs` replicates
+  axum's own internal connection-serving code directly (the
+  `Builder::new(TokioExecutor::new()).serve_connection_with_upgrades(...)`
+  call is copied from axum's own `src/serve.rs`, not invented), with a
+  TLS handshake inserted before each connection is handed to it. This
+  reuses the exact machinery already proven working for every plaintext
+  request this whole project has served, instead of a wrapper crate with
+  its own separate version constraints.
+- Uses `native-tls` (backed by the system's OpenSSL), not `rustls` — the
+  pure-Rust `rustls`/`webpki`/`ring` dependency chain hit the same
+  edition2024 toolchain wall documented in the v0.7/v0.8 notes for
+  `reqwest`/`tokio-postgres`, in *this* sandbox specifically.
+  `native-tls` sidesteps it entirely by linking the system OpenSSL that
+  was already installed for other reasons.
+
+### Known gaps, stated plainly
+
+- **PKCS#12 only.** If your certs come as separate PEM cert + key files
+  (the more common format from Let's Encrypt/certbot), they need
+  converting first: `openssl pkcs12 -export -out identity.p12 -inkey key.pem -in cert.pem`.
+  Direct PEM support would be a reasonable follow-up.
+- **No automatic certificate provisioning/renewal** (no ACME/Let's
+  Encrypt integration) — bring your own certificate, and rotate it
+  yourself before it expires.
+- **No HTTP→HTTPS redirect** — if both are somehow reachable, plain HTTP
+  isn't automatically upgraded. In practice only one mode runs per
+  process today (whichever `--tls-identity` selects), so this is mostly
+  theoretical, but worth knowing if that assumption ever changes.
+- **`tls_server.rs`'s accept loop doesn't set `TCP_NODELAY`** the way
+  `axum::serve` does by default — a minor latency detail, not a
+  correctness issue.

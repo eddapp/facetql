@@ -7,7 +7,7 @@ mod auth;
 mod config;
 mod importer;
 mod crypto;
-// mod importer;
+mod tls_server;
 
 use api::routes::create_router;
 use database::Database;
@@ -37,6 +37,16 @@ enum Command {
     Start {
         #[arg(long, env = "ENOCHIAN_PORT", default_value_t = 8080)]
         port: u16,
+        /// Path to a PKCS#12 (.p12/.pfx) file containing both the TLS
+        /// certificate and private key. If set (along with --tls-cert-password),
+        /// the server speaks HTTPS instead of HTTP. Generate a dev one with:
+        /// `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost"`
+        /// `openssl pkcs12 -export -out identity.p12 -inkey key.pem -in cert.pem -passout pass:<password>`
+        #[arg(long, env = "ENOCHIAN_TLS_IDENTITY")]
+        tls_identity: Option<PathBuf>,
+        /// Password for the PKCS#12 file above.
+        #[arg(long, env = "ENOCHIAN_TLS_IDENTITY_PASSWORD")]
+        tls_identity_password: Option<String>,
     },
     /// Copy every data file to `output_dir`, for offline backup — the
     /// same underlying idea as `pg_basebackup`: copy the files, don't
@@ -107,8 +117,10 @@ async fn main() {
             config::ensure_data_dir().expect("failed to create data directory");
             println!("Initialized Enochian data directory at {}", config::data_dir().display());
         }
-        Some(Command::Start { port }) => run_server(port).await,
-        None => run_server(8080).await,
+        Some(Command::Start { port, tls_identity, tls_identity_password }) => {
+            run_server(port, tls_identity, tls_identity_password).await
+        }
+        None => run_server(8080, None, None).await,
         Some(Command::Backup { output_dir }) => run_backup(output_dir),
         Some(Command::Restore { input_dir }) => run_restore(input_dir),
         Some(Command::Import { source }) => run_import(source).await,
@@ -207,14 +219,13 @@ async fn run_import(source: ImportSource) {
     }
 }
 
-async fn run_server(port: u16) {
+async fn run_server(port: u16, tls_identity: Option<PathBuf>, tls_identity_password: Option<String>) {
     config::ensure_data_dir().expect("failed to create data directory");
     recovery::recover();
 
     let db = Database::new();
     let app = create_router(db);
 
-    println!("Enochian Server Running on port {port}");
     println!("Data directory: {}", config::data_dir().display());
     println!(
         "Auth: requests to /node* and /edge* require header 'x-api-key', mapped to an \
@@ -227,5 +238,34 @@ async fn run_server(port: u16) {
         .await
         .unwrap();
 
-    axum::serve(listener, app).await.unwrap();
+    match tls_identity {
+        Some(identity_path) => {
+            let password = tls_identity_password.unwrap_or_else(|| {
+                eprintln!(
+                    "warning: --tls-identity was set without --tls-identity-password — \
+                     trying an empty password. This will fail for any real PKCS#12 file."
+                );
+                String::new()
+            });
+
+            let identity_bytes = std::fs::read(&identity_path).unwrap_or_else(|e| {
+                panic!("failed to read TLS identity file {}: {e}", identity_path.display())
+            });
+            let identity = native_tls::Identity::from_pkcs12(&identity_bytes, &password)
+                .unwrap_or_else(|e| panic!("failed to load TLS identity: {e}"));
+            let acceptor: tokio_native_tls::TlsAcceptor =
+                native_tls::TlsAcceptor::new(identity).unwrap().into();
+
+            println!("Enochian Server Running on port {port} (HTTPS)");
+            tls_server::serve_tls(listener, app, acceptor).await;
+        }
+        None => {
+            println!(
+                "Enochian Server Running on port {port} (HTTP — no TLS; either pass \
+                 --tls-identity/--tls-identity-password for native HTTPS, or terminate \
+                 TLS at a reverse proxy in front of this, before running with real traffic)"
+            );
+            axum::serve(listener, app).await.unwrap();
+        }
+    }
 }
