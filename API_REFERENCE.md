@@ -103,6 +103,27 @@ matters for your compliance requirements).
 
 Returns every live node whose owner matches your authenticated identity.
 
+### `POST /transaction` — multiple operations, validated and applied together
+
+```json
+{
+  "operations": [
+    {"type":"insert_node","address":"Goal1","kind":"Goal","x":2,"y":1,"z":0,"q":0,"data":"{}","public":true},
+    {"type":"insert_edge","from":"Goal1","to":"Pers1","kind":"BELONGS_TO"},
+    {"type":"delete_node","address":"OldGoal"}
+  ]
+}
+```
+
+An edge can reference a node created earlier in the same batch. If ANY
+operation is invalid (bad edge target, delete target not found/not
+yours), **nothing in the batch is applied** — verified live, including
+that a node which would have succeeded on its own doesn't get created if
+a later operation in the same batch fails.
+
+**Not** crash-mid-commit-safe yet — see `SECURITY_NOTES.md` for exactly
+what guarantee this does and doesn't provide.
+
 ### `POST /node/:address/claim` — atomic job claim
 
 No body. Claims the node for the authenticated identity if nobody has yet.

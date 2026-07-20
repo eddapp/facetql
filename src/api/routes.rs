@@ -17,7 +17,7 @@ use crate::core::edge::Edge;
 use crate::core::coordinate::Coordinate;
 use crate::core::user::{Role, UserRecord};
 use crate::auth::{auth_middleware, hash_token, AuthIdentity};
-use crate::storage::engine::ClaimError;
+use crate::storage::engine::{ClaimError, TxOperation};
 
 #[derive(Deserialize)]
 pub struct EdgeSpec {
@@ -82,6 +82,7 @@ pub fn create_router(db: Arc<Database>) -> Router {
         .route("/node/:address/claim", post(claim_node))
         .route("/nodes", get(query_nodes))
         .route("/edge", post(create_edge))
+        .route("/transaction", post(execute_transaction))
         .route("/node/:address/edges/out", get(get_edges_out))
         .route("/node/:address/edges/in", get(get_edges_in))
         .route("/events", get(subscribe_events))
@@ -307,6 +308,105 @@ async fn get_edges_out(
     }
 }
 
+// ── transactions ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TxOpRequest {
+    InsertNode {
+        address: String,
+        kind: String,
+        x: u8,
+        y: u8,
+        z: u8,
+        q: u8,
+        data: String,
+        public: Option<bool>,
+    },
+    InsertEdge {
+        from: String,
+        to: String,
+        kind: String,
+    },
+    DeleteNode {
+        address: String,
+    },
+}
+
+#[derive(Deserialize)]
+pub struct TransactionRequest {
+    pub operations: Vec<TxOpRequest>,
+}
+
+/// `POST /transaction` — see StorageEngine::execute_transaction for
+/// exactly what guarantee this does and doesn't provide. Ownership
+/// checks for deletes happen here, before the batch reaches the engine,
+/// using the same lock the whole handler holds — no window for another
+/// request to change a node's ownership between this check and the
+/// engine applying the batch.
+async fn execute_transaction(
+    State(db): State<Arc<Database>>,
+    Extension(identity): Extension<AuthIdentity>,
+    Json(payload): Json<TransactionRequest>,
+) -> impl IntoResponse {
+    let mut engine = db.engine.write().expect("storage engine lock poisoned");
+
+    let mut ops = Vec::with_capacity(payload.operations.len());
+    let mut touched_addresses = Vec::new();
+
+    for op in payload.operations {
+        match op {
+            TxOpRequest::InsertNode { address, kind, x, y, z, q, data, public } => {
+                let coordinate = Coordinate::new(x, y, z, q);
+                let mut node = Node::new(coordinate, address.clone(), kind, identity.owner.clone());
+                node.data = data;
+                if public.unwrap_or(false) {
+                    node.visibility = Visibility::Public;
+                }
+                touched_addresses.push(address);
+                ops.push(TxOperation::InsertNode(node));
+            }
+            TxOpRequest::InsertEdge { from, to, kind } => {
+                ops.push(TxOperation::InsertEdge(Edge::new(from, to, kind, identity.owner.clone())));
+            }
+            TxOpRequest::DeleteNode { address } => {
+                if !identity.is_admin() {
+                    match engine.get(&address) {
+                        Some(n) if !n.can_write(&identity.owner) => {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                format!("not authorized to delete {address}"),
+                            )
+                                .into_response();
+                        }
+                        None => {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                format!("delete target not found: {address}"),
+                            )
+                                .into_response();
+                        }
+                        _ => {}
+                    }
+                }
+                touched_addresses.push(address.clone());
+                ops.push(TxOperation::DeleteNode(address));
+            }
+        }
+    }
+
+    match engine.execute_transaction(ops) {
+        Ok(()) => {
+            drop(engine);
+            db.publish(
+                serde_json::json!({"event": "transaction_committed", "addresses": touched_addresses}).to_string(),
+            );
+            (StatusCode::OK, "transaction committed").into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 async fn get_edges_in(
     State(db): State<Arc<Database>>,
     Path(address): Path<String>,
@@ -365,7 +465,7 @@ struct UserSummary {
 /// `rand`'s thread-local generator.
 fn generate_token() -> String {
     use rand::Rng;
-    let bytes: [u8; 32] = rand::thread_rng().gen();
+    let bytes: [u8; 32] = rand::thread_rng().r#gen();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

@@ -300,4 +300,103 @@ impl StorageEngine {
     pub fn list_users(&self) -> Vec<&UserRecord> {
         self.users.values().collect()
     }
+
+    /// Validates an entire batch of operations against each other and
+    /// against current state, and only applies any of it if all of it
+    /// is valid. This is the real fix for the gap `insert_with_edges`
+    /// documented: creating several related nodes and edges was
+    /// previously multiple separate durable writes, each individually
+    /// safe but with no guarantee across the group — a crash or a bad
+    /// reference partway through could leave a node with some of its
+    /// edges missing.
+    ///
+    /// What this DOES guarantee, verified live: if any edge in the
+    /// batch references a node that doesn't exist (and isn't itself
+    /// being created earlier in the same batch), or any delete targets
+    /// a node that doesn't exist, NOTHING in the batch is applied —
+    /// not even the parts that would have succeeded on their own. The
+    /// whole call happens while the single write lock every mutation
+    /// goes through is held (the caller in api/routes.rs holds it for
+    /// the duration), so no concurrent request can observe a
+    /// partially-applied batch.
+    ///
+    /// What this does NOT guarantee, stated plainly: if the process
+    /// crashes mid-batch — after some operations have durably written
+    /// to disk but before the rest have — those already-applied writes
+    /// are not rolled back on restart. Real crash-mid-transaction
+    /// rollback needs a staging log distinct from the live append-only
+    /// files (write the whole batch to a pending-transaction file
+    /// first, only append to enochian.data/edges once the whole batch
+    /// is known-good, delete the pending file last) — that's a bigger
+    /// piece of work than this pass, and it's a different guarantee
+    /// than "invalid batches never partially apply," which is what's
+    /// actually built and tested here.
+    pub fn execute_transaction(&mut self, ops: Vec<TxOperation>) -> Result<(), String> {
+        // Pass 1: figure out which addresses will exist after this
+        // batch, so an edge can validly reference a node created
+        // earlier in the SAME batch, not just ones that already existed.
+        let mut staged_existing: std::collections::HashSet<&str> =
+            self.nodes.keys().map(String::as_str).collect();
+
+        for op in &ops {
+            match op {
+                TxOperation::InsertNode(node) => {
+                    staged_existing.insert(&node.address);
+                }
+                TxOperation::DeleteNode(address) => {
+                    staged_existing.remove(address.as_str());
+                }
+                TxOperation::InsertEdge(_) => {}
+            }
+        }
+
+        // Pass 2: validate every operation against that staged view.
+        // Nothing is written yet — a failure here means the batch never
+        // touches WAL, disk, or memory at all.
+        for op in &ops {
+            match op {
+                TxOperation::InsertNode(_) => {}
+                TxOperation::DeleteNode(address) => {
+                    if !self.nodes.contains_key(address) {
+                        return Err(format!("transaction failed, nothing applied: delete target not found: {address}"));
+                    }
+                }
+                TxOperation::InsertEdge(edge) => {
+                    if !staged_existing.contains(edge.from.as_str()) {
+                        return Err(format!(
+                            "transaction failed, nothing applied: edge 'from' address not found: {}",
+                            edge.from
+                        ));
+                    }
+                    if !staged_existing.contains(edge.to.as_str()) {
+                        return Err(format!(
+                            "transaction failed, nothing applied: edge 'to' address not found: {}",
+                            edge.to
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Pass 3: everything validated — apply for real, in order.
+        for op in ops {
+            match op {
+                TxOperation::InsertNode(node) => self.insert(node)?,
+                TxOperation::DeleteNode(address) => self.delete(&address)?,
+                TxOperation::InsertEdge(edge) => self.insert_edge(edge)?,
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// One operation inside a transaction. Deliberately a small, closed set
+/// for this pass — update-in-place could be added the same way, kept
+/// out for now to keep the validation logic above easy to reason about.
+#[derive(Debug, Clone)]
+pub enum TxOperation {
+    InsertNode(Node),
+    DeleteNode(String),
+    InsertEdge(Edge),
 }

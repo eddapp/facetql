@@ -5,6 +5,7 @@ mod rules;
 mod database;
 mod auth;
 mod config;
+mod importer;
 
 use api::routes::create_router;
 use database::Database;
@@ -13,12 +14,6 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 /// EnochianDB — a standalone, coordinate-native database server.
-///
-/// Run without a subcommand to start the server (same behavior as
-/// every prior checkpoint). `init` and `start` are explicit subcommands
-/// for the install-and-run workflow (think `initdb` + `pg_ctl start`),
-/// so `enochian init && enochian start` reads the same as the
-/// PostgreSQL/MongoDB/Redis install experience this is meant to match.
 #[derive(Parser)]
 #[command(name = "enochian", version, about, long_about = None)]
 struct Cli {
@@ -33,17 +28,67 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create the data directory and exit. Not required before `start`
-    /// — `start` calls the same setup — but useful for scripting an
-    /// install (mirrors `initdb`/`docker volume create` conventions
-    /// people already expect from a real DBMS).
+    /// Create the data directory and exit.
     Init,
-    /// Start the server. This is also what running `enochian` with no
+    /// Start the server. Also what running `enochian` with no
     /// subcommand does, for backward compatibility.
     Start {
-        /// Port to listen on. Also settable via ENOCHIAN_PORT.
         #[arg(long, env = "ENOCHIAN_PORT", default_value_t = 8080)]
         port: u16,
+    },
+    /// Copy every data file to `output_dir`, for offline backup — the
+    /// same underlying idea as `pg_basebackup`: copy the files, don't
+    /// touch a running server's writes. Run this against a data
+    /// directory that ISN'T currently being written to by a live
+    /// `enochian start` — this does a plain file copy, not a
+    /// consistent-snapshot-of-a-live-server backup (that's a real,
+    /// harder feature — see SECURITY_NOTES.md).
+    Backup {
+        output_dir: PathBuf,
+    },
+    /// Restore data files from a directory created by `backup` into
+    /// the configured data directory. Refuses to run if the target
+    /// data directory already has data in it, to avoid silently
+    /// clobbering something — move/rename the existing directory
+    /// first if that's really what you want.
+    Restore {
+        input_dir: PathBuf,
+    },
+    /// Bring rows from an existing database into Enochian. Currently
+    /// supports Postgres. Talks to a *running* `enochian start` over
+    /// its normal API — start the server first.
+    Import {
+        #[command(subcommand)]
+        source: ImportSource,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportSource {
+    /// `enochian import postgres --pg-url postgres://... --table clients --kind Client --token <admin-or-user-token>`
+    Postgres {
+        /// Postgres connection string, e.g. postgres://user:pass@host/db
+        #[arg(long)]
+        pg_url: String,
+        /// Table to import, one Enochian node per row.
+        #[arg(long)]
+        table: String,
+        /// Node `kind` to assign every imported row.
+        #[arg(long)]
+        kind: String,
+        /// Column used to build a stable node address (pg_<table>_<value>).
+        /// Falls back to the row's position in the result set if this
+        /// column isn't present.
+        #[arg(long, default_value = "id")]
+        id_column: String,
+        /// Enochian server to import into.
+        #[arg(long, default_value = "http://localhost:8080")]
+        server: String,
+        /// Enochian x-api-key to authenticate the import as. Imported
+        /// rows are owned by whichever identity this token maps to —
+        /// same rule as every other write.
+        #[arg(long, env = "ENOCHIAN_TOKEN")]
+        token: String,
     },
 }
 
@@ -62,17 +107,106 @@ async fn main() {
         }
         Some(Command::Start { port }) => run_server(port).await,
         None => run_server(8080).await,
+        Some(Command::Backup { output_dir }) => run_backup(output_dir),
+        Some(Command::Restore { input_dir }) => run_restore(input_dir),
+        Some(Command::Import { source }) => run_import(source).await,
+    }
+}
+
+/// Every file this checkpoint's storage layer writes. Kept as one list
+/// so backup/restore stay in sync automatically if a future checkpoint
+/// adds another data file — update this list, both commands pick it up.
+const DATA_FILES: &[&str] = &[
+    "enochian.data",
+    "enochian.wal",
+    "enochian.edges",
+    "enochian.tombstones",
+    "enochian.users",
+];
+
+fn run_backup(output_dir: PathBuf) {
+    std::fs::create_dir_all(&output_dir).expect("failed to create backup output directory");
+
+    let mut copied = 0;
+    for filename in DATA_FILES {
+        let src = config::data_file(filename);
+        if src.exists() {
+            let dst = output_dir.join(filename);
+            std::fs::copy(&src, &dst)
+                .unwrap_or_else(|e| panic!("failed to copy {}: {e}", src.display()));
+            copied += 1;
+        }
+    }
+
+    println!(
+        "Backed up {copied} data file(s) from {} to {}",
+        config::data_dir().display(),
+        output_dir.display()
+    );
+}
+
+fn run_restore(input_dir: PathBuf) {
+    let existing: Vec<&str> = DATA_FILES
+        .iter()
+        .filter(|f| config::data_file(f).exists())
+        .copied()
+        .collect();
+
+    if !existing.is_empty() {
+        eprintln!(
+            "refusing to restore: the target data directory ({}) already has data \
+             ({}). Move it aside first if you really want to overwrite it.",
+            config::data_dir().display(),
+            existing.join(", ")
+        );
+        std::process::exit(1);
+    }
+
+    config::ensure_data_dir().expect("failed to create data directory");
+
+    let mut restored = 0;
+    for filename in DATA_FILES {
+        let src = input_dir.join(filename);
+        if src.exists() {
+            let dst = config::data_file(filename);
+            std::fs::copy(&src, &dst)
+                .unwrap_or_else(|e| panic!("failed to copy {}: {e}", src.display()));
+            restored += 1;
+        }
+    }
+
+    println!(
+        "Restored {restored} data file(s) from {} into {}",
+        input_dir.display(),
+        config::data_dir().display()
+    );
+}
+
+async fn run_import(source: ImportSource) {
+    match source {
+        ImportSource::Postgres { pg_url, table, kind, id_column, server, token } => {
+            println!("Importing table '{table}' from Postgres into Enochian ({server})...");
+            match importer::import_postgres_table(&pg_url, &table, &kind, "", &id_column, &server, &token).await {
+                Ok(summary) => {
+                    println!("Imported {} row(s).", summary.imported);
+                    if !summary.failed.is_empty() {
+                        println!("{} row(s) failed:", summary.failed.len());
+                        for (address, err) in &summary.failed {
+                            println!("  {address}: {err}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("import failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 }
 
 async fn run_server(port: u16) {
     config::ensure_data_dir().expect("failed to create data directory");
-
-    // Print what the WAL recorded before this boot. This is a status
-    // readout for now, not real crash recovery yet — actual recovery
-    // (replaying uncommitted WAL entries into storage) happens
-    // implicitly via StorageEngine::load() reading enochian.data
-    // directly, since every insert is durable before it returns.
     recovery::recover();
 
     let db = Database::new();
@@ -82,9 +216,9 @@ async fn run_server(port: u16) {
     println!("Data directory: {}", config::data_dir().display());
     println!(
         "Auth: requests to /node* and /edge* require header 'x-api-key', mapped to an \
-         owner identity via ENOCHIAN_TOKENS (format: token1:alice,token2:bob). \
-         A single dev token is used if ENOCHIAN_TOKENS is unset — do not run \
-         production traffic against that."
+         owner identity via ENOCHIAN_TOKENS (format: token1:alice,token2:bob) plus any \
+         users created via POST /admin/users. A single admin dev token is used if \
+         ENOCHIAN_TOKENS is unset — do not run production traffic against that."
     );
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))

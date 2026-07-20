@@ -55,13 +55,19 @@ curl -X POST http://localhost:8080/node \
 ### CLI reference
 
 ```
-enochian [--data-dir PATH] init            # create the data directory
-enochian [--data-dir PATH] start [--port N]  # run the server (default port 8080)
-enochian                                     # same as `start`, for convenience
+enochian [--data-dir PATH] init                          # create the data directory
+enochian [--data-dir PATH] start [--port N]               # run the server (default port 8080)
+enochian                                                   # same as `start`, for convenience
+enochian [--data-dir PATH] backup <output_dir>             # copy data files out
+enochian [--data-dir PATH] restore <input_dir>             # copy data files back in (refuses to clobber existing data)
+enochian import postgres --pg-url <url> --table <t> --kind <k> --token <token> [--id-column id] [--server http://localhost:8080]
+                                                             # bring rows from an existing Postgres table in, one node per row
 ```
 
 `--data-dir` defaults to `~/.enochian` and is also settable via
 `ENOCHIAN_DATA_DIR`. `--port` is also settable via `ENOCHIAN_PORT`.
+`import postgres` needs a *running* `enochian start` to import into — it
+talks to the API, not the data files directly.
 
 ## What this actually is right now
 

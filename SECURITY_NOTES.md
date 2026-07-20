@@ -330,3 +330,102 @@ authenticated identity being equal.
   reconstructable from the WAL but there's no queryable audit log the way a
   compliance-sensitive deployment (e.g. anything touching PIAL identities)
   would eventually want.
+
+## v0.7 checkpoint — more CLI, and a bridge from an existing database
+
+### Added, verified live
+
+- **`enochian backup <dir>` / `enochian restore <dir>`** — copies every
+  data file out to a directory, and back in. Verified end-to-end: created
+  a node, backed it up, restored into a brand-new empty data directory,
+  booted a second server instance against the restored copy on a
+  different port, and confirmed the node was actually there. Also
+  verified the safety refusal: restoring a second time into a directory
+  that already has data is refused rather than silently overwritten.
+  Explicitly a plain file copy, not a consistent-snapshot-of-a-live-server
+  backup — run it against a data directory that isn't being actively
+  written to by a running `enochian start`, same caveat `pg_basebackup`
+  has for a similarly simple approach.
+
+### Added, NOT verified in this environment — read this before relying on it
+
+- **`enochian import postgres`** — pulls rows from an existing Postgres
+  table into Enochian, one node per row, through the same `POST /node`
+  API any other client uses (deliberately not direct file access — see
+  the comment in `importer.rs` for why: two processes writing straight to
+  `enochian.data` with no shared lock is a real corruption risk this
+  avoids entirely by going through the running server instead).
+  Type-dispatches Postgres columns (bool, int2/4/8, float4/8, text/
+  varchar, date, timestamp, timestamptz) into JSON; unrecognized types
+  fall back to a text representation rather than being silently dropped.
+  **I could not get `tokio-postgres` to build in this sandbox** — its
+  dependency tree pulls in a crate that requires a newer Cargo edition
+  than the Rust toolchain available here (1.75) supports, regardless of
+  which tokio-postgres version I pinned. This is an environment
+  limitation, not a known issue with the code itself — the code follows
+  tokio-postgres's documented API directly and every other module in this
+  checkpoint (backup/restore, the full CLI, everything from v0.1–v0.6)
+  builds and passes its tests in this same environment. **Run
+  `cargo build` on a normal, up-to-date Rust toolchain before trusting
+  this — if it doesn't compile cleanly there, that's a real bug and I
+  want to know about it, not something to paper over.**
+
+## v0.8 checkpoint — real multi-op transactions
+
+### Added, verified live
+
+- **`POST /transaction`** — batches `insert_node`, `insert_edge`, and
+  `delete_node` operations and validates the *entire batch* before
+  applying any of it. Verified live, both directions: a 3-operation batch
+  (create Person, create Goal, link them) committed and all three were
+  confirmed present; a batch referencing a nonexistent edge target was
+  rejected with `400` and the node in that same batch — which would have
+  succeeded entirely on its own — was confirmed NOT created. That's the
+  actual guarantee: an invalid batch touches nothing, not even the valid
+  parts of it.
+- Edge operations can reference a node created earlier in the *same*
+  batch, not just nodes that already existed — the whole batch's final
+  state is computed before anything is validated.
+- Delete permission (ownership/admin) is checked for every delete target
+  before the batch reaches the engine, using the same lock the whole
+  request holds — no window for another request to change ownership
+  between the check and the batch applying.
+
+### Stated plainly — what this is NOT
+
+This is batch validation with atomic apply-if-valid, not crash-safe
+multi-write commit. If the process dies **after** some operations in an
+already-validated batch have durably written to disk but **before** the
+rest have, those partial writes are not rolled back on restart — there's
+no separate pending-transaction staging log yet, just the same
+append-only files every other write already uses. Real crash-mid-commit
+protection needs that staging log (write the whole batch to a pending
+file, only append to the live files once the entire batch is confirmed
+good, delete the pending file last) — that's real, separate work, and I
+don't want "transactions" in the name to imply a stronger guarantee than
+what's actually built and tested here.
+
+## v0.8.1 — fix: importer.rs referenced reqwest without it being declared
+
+Real bug, caught by your build, not mine: `reqwest` got dropped from
+`Cargo.toml` while I was isolating a toolchain issue in my own sandbox
+(see the v0.7 notes above) and never got restored correctly before that
+checkpoint shipped. Fixed:
+
+- `reqwest` is back in `Cargo.toml`, with `rustls-tls` (not the default
+  `native-tls`, to avoid pulling a different problematic dependency chain).
+- `importer.rs` no longer calls `.json(&body)` — it builds the JSON string
+  itself (already had `serde_json::Value` in hand) and sends it via
+  `.body(...)` with an explicit `content-type` header instead. This
+  removes the dependency on reqwest's `json` cargo feature being enabled
+  correctly at all, so this specific class of mismatch can't recur even
+  if the dependency list changes again later.
+
+**Still unverified in my sandbox** — same as v0.7: this environment's old
+Rust toolchain can't get past dependency resolution for `reqwest` OR
+`tokio-postgres` at all (confirmed separately, same edition2024 wall).
+Your build getting a real Rust compiler error rather than a dependency
+resolution error is actually a good sign — it means your toolchain
+handles this dependency graph fine; this was a real missing-dependency
+bug on my end, not an environment issue on yours. Please run
+`cargo build` again and let me know if anything else surfaces.
